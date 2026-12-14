@@ -251,7 +251,7 @@ mod tests {
     #[test]
     fn invalid_typed_accelerators_fail_before_reaching_a_backend() {
         let menu = MenuSpec {
-            #[cfg(feature = "custom-icons")]
+            #[cfg(feature = "static-icons")]
             command_icons: Vec::new(),
             id: None,
             title: None,

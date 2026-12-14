@@ -26,7 +26,7 @@ The current version, **`0.3.0-alpha.2`**, is a prerelease.
 ## Overview
 
 - **One application codebase**: shared state, messages, layout and component declarations across Win32, AppKit and Linux hosts.
-- **Cargo feature selection**: opt into controls, services and backends. Defaults are `window`, `button` and `label`.
+- **Cargo feature selection** defaults to `window`, `button`, `label` and `clipboard`.
 - **Explicit state and identity**: typed messages, strong IDs, controlled input and stable component identity.
 - **Platform appearance**: semantic themes, system fonts, icons, DPI and platform component profiles shape the final UI.
 - **Two authoring paths**: Rust Views or validated, reloadable and embeddable UI documents.
@@ -134,8 +134,12 @@ distributions. Backend selection and porting constraints are covered in
 
 ## Cargo features
 
-The default configuration provides windows, buttons and text. Enable additional
-features for the controls and services your application uses:
+The default configuration provides windows, buttons, labels and the system
+clipboard. Enable `textbox` for ordinary text fields. Desktop editing includes
+plain-text copy, cut and paste. Use `clipboard` for direct text and image reads
+and writes, and `clipboard-files` for Windows file lists.
+
+To select each feature explicitly, disable the defaults in the dependency declaration.
 
 ```toml
 [dependencies]
@@ -153,13 +157,23 @@ zsui = { version = "0.3.0-alpha.2", default-features = false, features = [
 | Collections | `list`, `virtual-list`, `paged-list`, `grid-view`, `tree`, `table` |
 | Overlays and feedback | `dialog`, `flyout`, `menu-flyout`, `context-menu`, `tooltip`, `toast`, `info-bar`, `teaching-tip`, `progress`, `progress-ring` |
 | Compositions | `shell`, `document-shell`, `tabs`, `accordion`, `breadcrumb`, `badge`, `calculator` |
-| Media | `image`, `image-preview`, `video` |
+| Media and application icons | `image`, `image-preview`, `video`, `static-icons`, `path-icons`, `custom-icons` |
 | System services and themes | `clipboard`, `tray`, `hotkey`, `settings`, `style`, `dark-mode`, `localization` |
 | Accessibility | `accessibility`, `linux-direct-accessibility` |
 | UI documents and tools | `ui-document`, `ui-document-runtime`, `ui-viewer` |
 | Aggregate configurations | `all-widgets`, `full` |
 
 `window` selects the default desktop host through target-specific dependencies.
+Windows uses system DirectWrite by default. Add `windows-rust-text` to opt
+into Rust text, or disable defaults and select `windows-host,windows-rust-text`
+for a Windows-only build with the GDI fallback. See [Windows text paths](docs/text-rendering.md#windows-paths).
+
+Compile fixed monochrome artwork with `zsui-iconc` and enable only
+[`static-icons`](docs/native-icons.md#precompiled-application-icons) at runtime.
+Use `custom-icons` for runtime SVG. Tray applications can opt into
+`.release_view_when_hidden()` and bound retained decoded images with
+[`ImageFrameCache`](docs/image-preview.md#decoded-image-cache).
+
 Linux defaults to `linux-direct`. To choose GTK4 or `linux-direct-lite`, disable
 default features and select the backend explicitly, so the default Linux renderer
 is not also enabled. `linux-direct-lite` uses tiny-skia and ZSUI's Rust text engine.
@@ -174,7 +188,7 @@ select the features they need. ZSUI currently ships as one crate.
 
 | Platform | Native host and rendering | System integration |
 | --- | --- | --- |
-| Windows | Win32 windows, buffered GDI/GDI+ rendering, Rust text by default | IME, UI Automation, clipboard, file panels, menus, tray |
+| Windows | Win32 windows and buffered GDI/GDI+ rendering, DirectWrite by default, optional Rust text | IME, UI Automation, clipboard, file panels, menus, tray |
 | macOS | NSApplication/NSWindow, AppKit/Core Graphics, Core Text | NSTextInputClient, NSAccessibility, clipboard, file panels, menus, NSStatusItem |
 | Linux | Wayland/X11 + Softbuffer + Cairo/Pango by default; optional tiny-skia or GTK4 host | IME, clipboard, XDG portal, menus; AT-SPI through the selected accessibility bridge |
 | Android | Host, lifecycle and FFI contracts | Activity runtime implementation and device verification remain pending |

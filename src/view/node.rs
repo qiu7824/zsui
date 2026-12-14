@@ -5,6 +5,13 @@ impl WidgetId {
     pub const fn new(value: u64) -> Self {
         Self(value)
     }
+
+    #[cfg(any(feature = "scroll", feature = "textbox"))]
+    pub(crate) const fn has_stable_identity(self) -> bool {
+        // Application and document IDs survive a full teardown. Automatic
+        // path IDs and composite subtargets need a live tree to disambiguate.
+        self.0 & AUTOMATIC_WIDGET_ID_NAMESPACE == 0
+    }
 }
 
 /// An owned, typed value-to-message callback used by controls that emit values.

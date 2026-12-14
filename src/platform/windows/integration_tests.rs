@@ -11,6 +11,333 @@ pub(super) fn on_ui(test: impl FnOnce() + Send + 'static) {
     .expect("native integration test UI thread");
 }
 
+#[cfg(feature = "label")]
+#[test]
+#[ignore = "requires a desktop session and a temporary non-activating window"]
+fn win32_frame_rebuild_waits_for_paint_and_merges_the_final_plan() {
+    use windows_sys::Win32::Graphics::Gdi::GetUpdateRect;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{PeekMessageW, PM_REMOVE};
+
+    on_ui(|| {
+        let handle = crate::UiInvalidationHandle::new();
+        let builds = Arc::new(AtomicUsize::new(0));
+        let value = Arc::new(AtomicUsize::new(0));
+        let runtime = crate::native_window("Frame test")
+            .invalidation_handle(handle.clone())
+            .stateful_view(
+                (),
+                {
+                    let builds = builds.clone();
+                    let value = value.clone();
+                    move |_| {
+                        builds.fetch_add(1, Ordering::SeqCst);
+                        crate::text(value.load(Ordering::SeqCst).to_string())
+                    }
+                },
+                |_, (): (), _| {},
+            )
+            .native_view_input_runtime();
+        let plan = runtime.current_composed_draw_plan();
+        let route = WindowsWin32ViewInputRoute::from_shared_runtime(runtime);
+        let windows = create_owned_windows_for_specs_with_draw_plans_and_input_routes(
+            &[WindowSpec::new("ZSUI frame test")
+                .size(260, 120)
+                .visible(false)],
+            &[plan],
+            &[Some(route)],
+        )
+        .unwrap();
+        let hwnd = windows[0].main();
+        let dispatch = |message| unsafe {
+            let mut event = zeroed();
+            assert_ne!(
+                PeekMessageW(&mut event, hwnd, message, message, PM_REMOVE),
+                0,
+                "missing message {message:#x}"
+            );
+            DispatchMessageW(&event);
+        };
+        unsafe {
+            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            UpdateWindow(hwnd);
+        }
+        let before = builds.load(Ordering::SeqCst);
+        assert!(handle.request_rebuild());
+        dispatch(ZSUI_WIN32_INVALIDATE_VIEW_MESSAGE);
+        for i in 1..=1_000 {
+            value.store(i, Ordering::SeqCst);
+            assert!(!handle.request_rebuild());
+        }
+        assert_eq!(builds.load(Ordering::SeqCst), before);
+        dispatch(WM_PAINT);
+        assert_eq!(builds.load(Ordering::SeqCst), before + 1);
+        let final_plan = window_draw_plan(hwnd).unwrap();
+        assert!(final_plan
+            .commands
+            .iter()
+            .any(|c| matches!(c, crate::NativeDrawCommand::Text(t) if t.text == "1000")));
+        assert_eq!(unsafe { GetUpdateRect(hwnd, null_mut(), 0) }, 0);
+
+        // An intermediate change that reverts before paint has no damage.
+        install_windows_win32_window_draw_plan(hwnd, NativeDrawPlan::default());
+        install_windows_win32_window_draw_plan(hwnd, (*final_plan).clone());
+        assert_eq!(unsafe { GetUpdateRect(hwnd, null_mut(), 0) }, 0);
+        dispatch(WM_PAINT);
+        assert!(take_window_damage_base(hwnd).is_none());
+        assert_eq!(builds.load(Ordering::SeqCst), before + 1);
+    });
+}
+
+#[cfg(all(feature = "textbox", feature = "button", feature = "label"))]
+#[test]
+#[ignore = "requires a desktop session and two temporary non-activating windows"]
+fn win32_frame_rebuild_isolates_windows_and_keeps_ordered_input_and_restore() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        PeekMessageW, PM_NOREMOVE, PM_REMOVE, SW_HIDE,
+    };
+
+    on_ui(|| {
+        let handles = [
+            crate::UiInvalidationHandle::new(),
+            crate::UiInvalidationHandle::new(),
+        ];
+        let builds = [Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0))];
+        let values = [Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0))];
+        let mut plans = Vec::new();
+        let mut routes = Vec::new();
+        let mut specs = Vec::new();
+        #[derive(Clone)]
+        enum Msg {
+            Edited(String),
+            Push(char),
+        }
+        for i in 0..2 {
+            let n = builds[i].clone();
+            let value = values[i].clone();
+            let title = format!("ZSUI isolated frame {i}");
+            let runtime = crate::native_window(&title)
+                .size(320, 160)
+                .release_view_when_hidden()
+                .invalidation_handle(handles[i].clone())
+                .stateful_view_with_app_commands(
+                    String::new(),
+                    move |state| {
+                        n.fetch_add(1, Ordering::SeqCst);
+                        crate::column([
+                            crate::textbox(state)
+                                .id(crate::WidgetId::new(1))
+                                .on_change(Msg::Edited),
+                            crate::button("A")
+                                .id(crate::WidgetId::new(2))
+                                .on_click(Msg::Push('A')),
+                            crate::text(format!("window-{i}-{}", value.load(Ordering::SeqCst))),
+                        ])
+                    },
+                    |state, message, _| match message {
+                        Msg::Edited(value) => *state = value,
+                        Msg::Push(ch) => state.push(ch),
+                    },
+                    |command| match command {
+                        Command::Custom { id, .. } if id == "first" => Some(Msg::Push('1')),
+                        Command::Custom { id, .. } if id == "second" => Some(Msg::Push('2')),
+                        _ => None,
+                    },
+                )
+                .native_view_input_runtime();
+            let spec = WindowSpec::new(title).size(320, 160).visible(false);
+            #[cfg(feature = "window-surface")]
+            let spec = if i == 1 {
+                let mut spec = spec.decorations(false);
+                spec.transparent = true;
+                spec.integration.surface = crate::WindowSurface::PerPixelAlpha {
+                    hit_test: crate::AlphaHitTest::TransparentPixels,
+                };
+                spec
+            } else {
+                spec
+            };
+            specs.push(spec);
+            plans.push(runtime.current_composed_draw_plan());
+            routes.push(Some(WindowsWin32ViewInputRoute::from_shared_runtime(
+                runtime,
+            )));
+        }
+        let windows = create_owned_windows_for_specs_with_draw_plans_and_input_routes(
+            &specs, &plans, &routes,
+        )
+        .unwrap();
+        drop(routes);
+        let a = windows[0].main();
+        let b = windows[1].main();
+        let dispatch = |hwnd, message| unsafe {
+            let mut event = zeroed();
+            assert_ne!(
+                PeekMessageW(&mut event, hwnd, message, message, PM_REMOVE),
+                0,
+                "missing {message:#x} for window {hwnd:?}"
+            );
+            DispatchMessageW(&event);
+        };
+        let idle = |hwnd| unsafe {
+            let mut event = zeroed();
+            for message in [ZSUI_WIN32_INVALIDATE_VIEW_MESSAGE, WM_PAINT] {
+                assert_eq!(
+                    PeekMessageW(&mut event, hwnd, message, message, PM_NOREMOVE),
+                    0,
+                    "unexpected {message:#x} for idle window {hwnd:?}"
+                );
+            }
+        };
+        let shows = |hwnd, text: &str| {
+            window_draw_plan(hwnd)
+                .unwrap()
+                .commands
+                .iter()
+                .any(|cmd| matches!(cmd, crate::NativeDrawCommand::Text(t) if t.text == text))
+        };
+        for hwnd in [a, b] {
+            unsafe {
+                ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                UpdateWindow(hwnd);
+            }
+        }
+        let b_before = builds[1].load(Ordering::SeqCst);
+        let point = |widget| {
+            let routes = window_view_input_routes().lock().unwrap();
+            let record = routes
+                .iter()
+                .find(|record| record.hwnd == a as isize)
+                .unwrap();
+            let bounds = record
+                .route
+                .interaction_plan()
+                .unwrap()
+                .hit_target_for_widget(crate::WidgetId::new(widget))
+                .unwrap()
+                .bounds;
+            crate::Point {
+                x: bounds.x + 2,
+                y: bounds.y + bounds.height / 2,
+            }
+        };
+        dispatch_windows_win32_window_view_click(a, point(1)).unwrap();
+        let external = handles[0].clone();
+        let published = values[0].clone();
+        std::thread::spawn(move || {
+            for value in 1..=1_000 {
+                published.store(value, Ordering::SeqCst);
+                assert_eq!(external.request_rebuild(), value == 1);
+            }
+        })
+        .join()
+        .unwrap();
+        dispatch(a, ZSUI_WIN32_INVALIDATE_VIEW_MESSAGE);
+        for text in ["中", "文"] {
+            assert_eq!(
+                dispatch_windows_win32_window_view_text_input(a, text)
+                    .unwrap()
+                    .message_count,
+                1
+            );
+        }
+        let hover = point(2);
+        let before = builds[0].load(Ordering::SeqCst);
+        dispatch_windows_frame_pointer_move(a, hover, crate::ZsPointerModifiers::default())
+            .unwrap();
+        dispatch(a, WM_PAINT);
+        assert_eq!(builds[0].load(Ordering::SeqCst), before + 1);
+        assert!(shows(a, "中文") && shows(a, "window-0-1000"));
+        assert_eq!(builds[1].load(Ordering::SeqCst), b_before);
+        assert!(shows(b, "window-1-0"));
+        idle(a);
+        idle(b);
+
+        // The first window stays suspended while commands and a second
+        // window's frame proceed. Restore reads the latest values just once.
+        unsafe {
+            ShowWindow(a, SW_HIDE);
+        }
+        assert!(window_draw_plan(a).is_none());
+        values[0].store(1001, Ordering::SeqCst);
+        assert!(handles[0].request_rebuild());
+        handles[0]
+            .request_app_command(Command::custom("first"))
+            .unwrap();
+        handles[0]
+            .request_app_command(Command::custom("second"))
+            .unwrap();
+        dispatch(a, ZSUI_WIN32_INVALIDATE_VIEW_MESSAGE);
+        dispatch(a, ZSUI_WIN32_INVALIDATE_VIEW_MESSAGE);
+        assert!(window_draw_plan(a).is_none());
+        for value in 1..=1_000 {
+            values[1].store(value, Ordering::SeqCst);
+            assert_eq!(handles[1].request_rebuild(), value == 1);
+        }
+        dispatch(b, ZSUI_WIN32_INVALIDATE_VIEW_MESSAGE);
+        assert_eq!(builds[1].load(Ordering::SeqCst), b_before);
+        dispatch(b, WM_PAINT);
+        assert_eq!(builds[1].load(Ordering::SeqCst), b_before + 1);
+        assert!(shows(b, "window-1-1000"));
+        idle(b);
+        let suspended = builds[0].load(Ordering::SeqCst);
+        unsafe {
+            ShowWindow(a, SW_SHOWNOACTIVATE);
+            UpdateWindow(a);
+        }
+        assert_eq!(builds[0].load(Ordering::SeqCst), suspended + 1);
+        assert!(shows(a, "中文12") && shows(a, "window-0-1001"));
+        assert_eq!(
+            windows_win32_window_view_input_report(a)
+                .unwrap()
+                .message_count,
+            4
+        );
+        assert_eq!(
+            windows_win32_window_view_input_report(b)
+                .unwrap()
+                .message_count,
+            0
+        );
+        #[cfg(feature = "window-surface")]
+        {
+            let services = windows[1].services.as_ref().unwrap();
+            assert!(services.direct2d.borrow().is_some());
+            unsafe {
+                ShowWindow(b, SW_HIDE);
+            }
+            assert!(window_draw_plan(b).is_none());
+            assert!(
+                services.direct2d.borrow().is_none(),
+                "hidden surface still owns its DIB"
+            );
+            // A stale paint or a hidden resize must neither resurrect the
+            // renderer nor consume the pending external update.
+            values[1].store(8, Ordering::SeqCst);
+            assert!(handles[1].request_rebuild());
+            dispatch(b, ZSUI_WIN32_INVALIDATE_VIEW_MESSAGE);
+            let before = builds[1].load(Ordering::SeqCst);
+            unsafe {
+                SendMessageW(b, WM_PAINT, 0, 0);
+                SendMessageW(b, WM_SIZE, 0, 0);
+            }
+            assert!(services.direct2d.borrow().is_none());
+            assert_eq!(builds[1].load(Ordering::SeqCst), before);
+            unsafe {
+                ShowWindow(b, SW_SHOWNOACTIVATE);
+                UpdateWindow(b);
+            }
+            assert!(services.direct2d.borrow().is_some());
+            assert_eq!(builds[1].load(Ordering::SeqCst), before + 1);
+            assert!(shows(b, "window-1-8"));
+        }
+        drop(windows);
+        for handle in handles {
+            assert!(!handle.request_rebuild());
+            assert!(handle.request_app_command(Command::Quit).is_err());
+        }
+    });
+}
+
 fn placement(id: crate::NativeHostId) -> crate::NativeHostPlacement {
     crate::NativeHostPlacement {
         id,
@@ -271,6 +598,77 @@ fn native_palette_queries_match_window_paint_in_dark_and_high_contrast_modes() {
                 assert_eq!(palette.resolve(role), renderer.resolve(role));
             }
         }
+    });
+}
+
+#[cfg(all(feature = "window-surface", feature = "native-smoke"))]
+#[test]
+#[ignore = "requires a desktop session and a temporary non-activating window"]
+fn win32_frame_rebuild_layered_surface_presents_only_the_last_plan() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{PeekMessageW, PM_REMOVE};
+
+    on_ui(|| {
+        let mut spec = WindowSpec::new("ZSUI layered frame")
+            .size(80, 60)
+            .decorations(false)
+            .visible(false);
+        spec.transparent = true;
+        spec.integration.surface = crate::WindowSurface::PerPixelAlpha {
+            hit_test: crate::AlphaHitTest::TransparentPixels,
+        };
+        let plan = |color| {
+            NativeDrawPlan::new([crate::NativeDrawCommand::FillRect {
+                rect: crate::Rect {
+                    x: 0,
+                    y: 0,
+                    width: 80,
+                    height: 60,
+                },
+                fill: crate::NativeDrawFill::Color(color),
+            }])
+        };
+        let windows = create_owned_windows_for_specs_with_draw_plans(
+            &[spec],
+            &[Some(plan(Color::rgba(200, 0, 0, 180)))],
+        )
+        .unwrap();
+        let hwnd = windows[0].main();
+        let pixel = || {
+            windows[0]
+                .services
+                .as_ref()
+                .unwrap()
+                .direct2d
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .proof_pixel(10, 10)
+                .unwrap()
+        };
+        unsafe {
+            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            UpdateWindow(hwnd);
+        }
+        let initial = pixel();
+        assert!(initial[2] > initial[1]);
+        install_windows_win32_window_draw_plan(hwnd, plan(Color::rgba(0, 0, 200, 180)));
+        assert_eq!(pixel(), initial);
+        install_windows_win32_window_draw_plan(hwnd, plan(Color::rgba(0, 200, 0, 180)));
+        assert_eq!(pixel(), initial);
+        unsafe {
+            let mut event = zeroed();
+            assert_ne!(
+                PeekMessageW(&mut event, hwnd, WM_PAINT, WM_PAINT, PM_REMOVE),
+                0
+            );
+            DispatchMessageW(&event);
+        }
+        let final_pixel = pixel();
+        assert!(
+            final_pixel[1] > final_pixel[2] && final_pixel[1] > final_pixel[0],
+            "expected green after paint, initial BGRA {initial:?}, got {final_pixel:?}"
+        );
+        assert_eq!(final_pixel[3], initial[3]);
     });
 }
 

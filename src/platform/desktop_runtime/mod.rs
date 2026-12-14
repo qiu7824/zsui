@@ -10,7 +10,7 @@ use crate::{
 
 mod process_memory;
 
-#[cfg_attr(all(windows, feature = "windows-win32"), path = "windows.rs")]
+#[cfg_attr(all(windows, feature = "windows-host"), path = "windows.rs")]
 #[cfg_attr(all(target_os = "macos", feature = "macos-appkit"), path = "macos.rs")]
 #[cfg_attr(
     all(
@@ -48,7 +48,7 @@ mod process_memory;
 )]
 #[cfg_attr(
     not(any(
-        all(windows, feature = "windows-win32"),
+        all(windows, feature = "windows-host"),
         all(target_os = "macos", feature = "macos-appkit"),
         all(
             target_os = "linux",
@@ -94,6 +94,77 @@ pub(super) struct DesktopSmokeRequest {
     pub(super) view_runtime: NativeViewInputRuntime,
     pub(super) shell_runtime: Option<ZsShellRuntime>,
     pub(super) options: NativeWindowSmokeRunOptions,
+}
+
+/// Transfer one slot per window, including windows without a drawing plan.
+/// The launcher must not keep a second scene alive for the entire event loop.
+#[derive(Default)]
+pub(crate) struct DesktopLaunchViews {
+    plans: std::vec::IntoIter<Option<NativeDrawPlan>>,
+    runtimes: std::vec::IntoIter<NativeViewInputRuntime>,
+}
+
+#[allow(dead_code)]
+impl DesktopLaunchViews {
+    pub(crate) fn new(
+        plans: Vec<Option<NativeDrawPlan>>,
+        runtimes: Vec<NativeViewInputRuntime>,
+    ) -> Self {
+        Self {
+            plans: plans.into_iter(),
+            runtimes: runtimes.into_iter(),
+        }
+    }
+
+    pub(crate) fn take_next(&mut self) -> (Option<NativeDrawPlan>, NativeViewInputRuntime) {
+        (
+            self.plans.next().flatten(),
+            self.runtimes.next().unwrap_or_default(),
+        )
+    }
+}
+
+pub(super) struct PendingSmokeReport {
+    windows: Vec<WindowSpec>,
+    options: NativeWindowSmokeRunOptions,
+    report: NativeWindowSmokeRunReport,
+}
+
+impl DesktopSmokeRequest {
+    /// Capture counters before handing all draw plans and input state to the host.
+    #[allow(dead_code)]
+    fn into_native_launch(self) -> (PendingSmokeReport, DesktopLaunchViews) {
+        let Self {
+            windows,
+            options,
+            draw_plans,
+            view_runtime,
+            // A host with shell input takes it before splitting off the report.
+            shell_runtime: _shell_runtime,
+        } = self;
+        let mut report = NativeWindowSmokeRunReport {
+            requested_window_count: windows.len(),
+            window_menu_requested_count: windows
+                .iter()
+                .filter(|window| window.menu.is_some())
+                .count(),
+            window_menu_native_command_count: windows
+                .iter()
+                .filter_map(|window| window.menu.as_ref())
+                .map(crate::native::menu_command_count)
+                .sum(),
+            ..NativeWindowSmokeRunReport::empty(options.clone())
+        };
+        crate::native::record_draw_plan_smoke(&mut report, &draw_plans);
+        (
+            PendingSmokeReport {
+                windows,
+                options,
+                report,
+            },
+            DesktopLaunchViews::new(draw_plans, vec![view_runtime]),
+        )
+    }
 }
 
 #[allow(dead_code)]
@@ -190,6 +261,11 @@ pub(super) trait DesktopRuntimeBackend: Default {
         &self,
         sample_point: &'static str,
     ) -> Option<NativeProofProcessMemoryEvidence>;
+
+    #[cfg(feature = "text-input-core")]
+    fn editor_clipboard() -> impl crate::ClipboardService {
+        crate::NativeClipboardService::new()
+    }
 
     fn read_clipboard(&mut self) -> ZsuiResult<Option<ClipboardData>> {
         Err(ZsuiError::unsupported(
@@ -297,6 +373,11 @@ pub(crate) fn open_file_dialog_required(spec: &FileDialogSpec) -> ZsuiResult<Opt
     })
 }
 
+#[cfg(feature = "text-input-core")]
+pub(crate) fn editor_clipboard() -> impl crate::ClipboardService {
+    SelectedDesktopRuntimeBackend::editor_clipboard()
+}
+
 pub(crate) fn read_clipboard() -> ZsuiResult<Option<ClipboardData>> {
     SelectedDesktopRuntimeBackend::default().read_clipboard()
 }
@@ -324,15 +405,13 @@ pub(crate) fn run_smoke_event_loop(
 
 #[allow(dead_code)]
 pub(super) fn complete_native_smoke(
-    request: DesktopSmokeRequest,
+    request: PendingSmokeReport,
     outcome: DesktopNativeSmokeOutcome,
     metadata: DesktopNativeSmokeMetadata,
 ) -> ZsuiResult<NativeWindowSmokeRunReport> {
-    let DesktopSmokeRequest {
+    let PendingSmokeReport {
         windows,
-        draw_plans,
-        view_runtime,
-        shell_runtime,
+        mut report,
         options,
     } = request;
     let expected_proof_input_reports =
@@ -348,22 +427,6 @@ pub(super) fn complete_native_smoke(
             ),
         ));
     }
-    let _backend_owned_state = (view_runtime, shell_runtime);
-    let mut report = NativeWindowSmokeRunReport {
-        requested_window_count: windows.len(),
-        window_menu_requested_count: windows
-            .iter()
-            .filter(|window| window.menu.is_some())
-            .count(),
-        window_menu_native_command_count: windows
-            .iter()
-            .filter_map(|window| window.menu.as_ref())
-            .map(crate::native::menu_command_count)
-            .sum(),
-        auto_close_after_ms: options.auto_close_after_ms,
-        ..NativeWindowSmokeRunReport::empty(options.clone())
-    };
-    crate::native::record_draw_plan_smoke(&mut report, &draw_plans);
     report.created_window_count = outcome.created_window_count;
     report.window_menu_attached_count = report
         .window_menu_requested_count
@@ -512,6 +575,50 @@ mod tests {
     use super::*;
 
     #[test]
+    fn desktop_launch_keeps_empty_window_slots_aligned_with_their_runtime() {
+        let mut releasing = NativeViewInputRuntime::default();
+        releasing.set_resource_policy(crate::NativeWindowResourcePolicy::ReleaseViewWhenHidden);
+        let mut views = DesktopLaunchViews::new(
+            vec![None, Some(NativeDrawPlan::default())],
+            vec![NativeViewInputRuntime::default(), releasing],
+        );
+        let (first, runtime) = views.take_next();
+        assert!(first.is_none() && !runtime.resource_policy().releases_view_when_hidden());
+        let (second, runtime) = views.take_next();
+        assert!(second.is_some() && runtime.resource_policy().releases_view_when_hidden());
+        let (extra, runtime) = views.take_next();
+        assert!(extra.is_none() && !runtime.resource_policy().releases_view_when_hidden());
+    }
+
+    #[cfg(feature = "label")]
+    #[test]
+    fn shared_smoke_report_keeps_counts_without_retaining_the_initial_scene() {
+        let plan = crate::native_window("Launch")
+            .view(crate::text::<()>("初始内容").appearance(crate::Appearance::default()))
+            .native_draw_plan()
+            .unwrap()
+            .clone()
+            .theme_mode(crate::ZsuiThemeMode::HighContrast);
+        let initial = std::sync::Arc::downgrade(&plan.appearance[0].style);
+        let (pending, mut views) = DesktopSmokeRequest {
+            windows: vec![WindowSpec::new("Launch")],
+            draw_plans: vec![Some(plan)],
+            view_runtime: NativeViewInputRuntime::default(),
+            shell_runtime: None,
+            options: NativeWindowSmokeRunOptions::quick(),
+        }
+        .into_native_launch();
+        let (current, _) = views.take_next();
+        assert!(initial.upgrade().is_some());
+        drop(current);
+        assert!(initial.upgrade().is_none());
+        assert_eq!(pending.report.draw_plan_window_count, 1);
+        assert_eq!(pending.report.high_contrast_draw_plan_window_count, 1);
+        assert_eq!(pending.report.text_command_count, 1);
+        assert!(views.take_next().0.is_none());
+    }
+
+    #[test]
     fn shared_smoke_report_accepts_native_status_item_evidence() {
         let options = NativeWindowSmokeRunOptions::quick()
             .status_item(TraySpec::new().item("Quit", crate::Command::Quit))
@@ -523,7 +630,9 @@ mod tests {
                 view_runtime: NativeViewInputRuntime::default(),
                 shell_runtime: None,
                 options,
-            },
+            }
+            .into_native_launch()
+            .0,
             DesktopNativeSmokeOutcome {
                 created_window_count: 1,
                 proof_input_reports: Vec::new(),
@@ -571,7 +680,9 @@ mod tests {
                 view_runtime: NativeViewInputRuntime::default(),
                 shell_runtime: None,
                 options,
-            },
+            }
+            .into_native_launch()
+            .0,
             DesktopNativeSmokeOutcome {
                 created_window_count: 1,
                 proof_input_reports: Vec::new(),

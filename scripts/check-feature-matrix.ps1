@@ -34,6 +34,8 @@ $singleFeatures = @(
     "label",
     "grid",
     "icon",
+    "static-icons",
+    "path-icons",
     "custom-icons",
     "grid-view",
     "widgets-base",
@@ -104,6 +106,7 @@ $singleFeatures = @(
     "component-gallery-demo",
     "desktop-winit",
     "windows-gdi",
+    "windows-host",
     "windows-win32",
     "windows-directwrite",
     "rust-text",
@@ -124,6 +127,11 @@ $singleFeatures = @(
 )
 
 $featureSets = @(
+    "windows-host,window-chrome,textbox,button,label,static-icons",
+    "windows-host,windows-directwrite,window-chrome,textbox,button,label,static-icons,native-smoke",
+    "windows-host,windows-rust-text,window-chrome,textbox,button,label,path-icons,native-smoke",
+    "window,windows-rust-text,window-chrome,textbox,button,label,custom-icons",
+    "window,window-chrome,textbox,button,label,static-icons,accessibility",
     "windows-win32,split-view,shell,table,icon,textbox,native-smoke,accessibility",
     "button,accordion,breadcrumb,canvas,flyout,menu-flyout,context-menu,label,grid",
     "textbox,password-box,tooltip,dialog,toast,info-bar,teaching-tip,checkbox,toggle,toggle-button,slider,number-box,radio,progress,progress-ring,auto-suggest,command-palette,combo,date-picker,time-picker,color-picker,tabs",
@@ -180,6 +188,34 @@ $missingFeatures = @($manifestFeatures | Where-Object { $_ -notin $checkedFeatur
 $unknownFeatures = @($checkedFeatures | Where-Object { $_ -notin $manifestFeatures })
 if ($missingFeatures.Count -gt 0 -or $unknownFeatures.Count -gt 0) {
     throw "feature matrix mismatch; missing=[$($missingFeatures -join ',')], unknown=[$($unknownFeatures -join ',')]"
+}
+
+# Check the resolved application graph, including transitive dependencies.
+# Compiling a feature alone cannot detect accidental activation of another engine.
+function Assert-ZsuiDependencyProfile {
+    param([string]$Features, [string[]]$RequiredPackages, [string[]]$ExcludedPackages)
+    $treeArgs = @("tree", "--edges", "normal", "--prefix", "none", "--format", "{p}")
+    if ($Locked) { $treeArgs += "--locked" }
+    if ($Features) { $treeArgs += @("--no-default-features", "--features", $Features) }
+    $packages = @(& cargo @treeArgs | ForEach-Object { ($_ -split ' ', 2)[0] } | Sort-Object -Unique)
+    if ($LASTEXITCODE -ne 0) { throw "cargo tree failed for [$Features]" }
+    $missing = @($RequiredPackages | Where-Object { $_ -notin $packages })
+    $unexpected = @($ExcludedPackages | Where-Object { $_ -in $packages })
+    if ($missing.Count -or $unexpected.Count) {
+        throw "dependency profile [$Features] missing=[$($missing -join ',')] unexpected=[$($unexpected -join ',')]"
+    }
+    Write-Host "dependency profile passed: $(if ($Features) { $Features } else { 'default' })"
+}
+
+$svgPackages = @("resvg", "usvg", "roxmltree")
+Assert-ZsuiDependencyProfile "static-icons" @() ($svgPackages + "tiny-skia")
+Assert-ZsuiDependencyProfile "path-icons" @("tiny-skia") $svgPackages
+Assert-ZsuiDependencyProfile "custom-icons" @("resvg", "usvg", "tiny-skia") @()
+if ($env:OS -eq "Windows_NT") {
+    $rustText = @("cosmic-text", "swash", "skrifa", "read-fonts")
+    Assert-ZsuiDependencyProfile "" @("windows", "windows-core") ($rustText + $svgPackages + "tiny-skia")
+    Assert-ZsuiDependencyProfile "window,window-chrome,button,label,textbox,static-icons" @("windows") ($rustText + $svgPackages + "tiny-skia")
+    Assert-ZsuiDependencyProfile "windows-host,windows-rust-text,window-chrome,button,label,textbox" $rustText @("windows")
 }
 
 foreach ($feature in $singleFeatures) {

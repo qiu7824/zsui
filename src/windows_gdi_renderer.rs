@@ -25,7 +25,7 @@ use crate::{
     NativeStyleResolver, Rect, Renderer, SemanticTextStyle, Size, TextLayout, TextRun, TextStyle,
     TextWeight, TextWrap, VerticalAlign, ZsIcon,
 };
-#[cfg(all(feature = "text-input-core", feature = "windows-win32"))]
+#[cfg(all(feature = "text-input-core", feature = "windows-host"))]
 use windows_sys::Win32::Globalization::{
     ScriptStringAnalyse, ScriptStringCPtoX, ScriptStringFree, ScriptString_pSize, SSA_BREAK,
     SSA_FALLBACK, SSA_GLYPHS, SSA_LINK,
@@ -45,10 +45,15 @@ use windows_sys::Win32::{
     UI::WindowsAndMessaging::SystemParametersInfoW,
 };
 
+#[cfg(any(
+    feature = "windows-rust-text",
+    all(feature = "windows-host", feature = "window-chrome")
+))]
+use windows_sys::Win32::Graphics::Gdi::RGBQUAD;
 #[cfg(feature = "windows-rust-text")]
 use windows_sys::Win32::Graphics::Gdi::{
     DPtoLP, GetClipBox, GetGraphicsMode, GetLayout, GetMapMode, GM_COMPATIBLE, LAYOUT_RTL, MM_TEXT,
-    NULLREGION, RGBQUAD, SIMPLEREGION,
+    NULLREGION, SIMPLEREGION,
 };
 
 #[allow(non_camel_case_types)]
@@ -133,7 +138,10 @@ unsafe extern "system" {
         phdc: *mut HDC,
     ) -> HPAINTBUFFER;
     fn EndBufferedPaint(hBufferedPaint: HPAINTBUFFER, fUpdateTarget: i32) -> i32;
-    #[cfg(feature = "windows-rust-text")]
+    #[cfg(any(
+        feature = "windows-rust-text",
+        all(feature = "windows-host", feature = "window-chrome")
+    ))]
     fn GetBufferedPaintBits(
         hBufferedPaint: HPAINTBUFFER,
         ppbBuffer: *mut *mut RGBQUAD,
@@ -154,6 +162,7 @@ const DT_NOPREFIX: u32 = 0x0800;
 const DT_END_ELLIPSIS: u32 = 0x0000_8000;
 const CLEARTYPE_QUALITY: u32 = 5;
 const GDIP_SMOOTHING_MODE_ANTI_ALIAS: i32 = 4;
+const GDIP_PIXEL_OFFSET_MODE_HALF: i32 = 4;
 const GDIP_UNIT_PIXEL: i32 = 2;
 const GDIP_FILL_MODE_ALTERNATE: i32 = 0;
 const SPI_GETNONCLIENTMETRICS: u32 = 0x0029;
@@ -241,6 +250,7 @@ unsafe extern "system" {
     fn GdipCreateFromHDC(hdc: HDC, graphics: *mut *mut c_void) -> i32;
     fn GdipDeleteGraphics(graphics: *mut c_void) -> i32;
     fn GdipSetSmoothingMode(graphics: *mut c_void, smoothing_mode: i32) -> i32;
+    fn GdipSetPixelOffsetMode(graphics: *mut c_void, mode: i32) -> i32;
     fn GdipCreateSolidFill(color: u32, brush: *mut *mut c_void) -> i32;
     fn GdipDeleteBrush(brush: *mut c_void) -> i32;
     fn GdipFillRectangleI(
@@ -255,12 +265,13 @@ unsafe extern "system" {
     fn GdipDeletePen(pen: *mut c_void) -> i32;
     fn GdipCreatePath(fill_mode: i32, path: *mut *mut c_void) -> i32;
     fn GdipDeletePath(path: *mut c_void) -> i32;
-    fn GdipAddPathArcI(
+    fn GdipAddPathRectangle(path: *mut c_void, x: f32, y: f32, width: f32, height: f32) -> i32;
+    fn GdipAddPathArc(
         path: *mut c_void,
-        x: i32,
-        y: i32,
-        width: i32,
-        height: i32,
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
         start_angle: f32,
         sweep_angle: f32,
     ) -> i32;
@@ -331,7 +342,10 @@ pub struct WindowsBufferedPaint {
     dc: HDC,
     update_target: bool,
     _context: Rc<BufferedPaintContext>,
-    #[cfg(feature = "windows-rust-text")]
+    #[cfg(any(
+        feature = "windows-rust-text",
+        all(feature = "windows-host", feature = "window-chrome")
+    ))]
     rect: RECT,
 }
 
@@ -351,7 +365,10 @@ impl WindowsBufferedPaint {
                 dc: paint_dc,
                 update_target: true,
                 _context: context,
-                #[cfg(feature = "windows-rust-text")]
+                #[cfg(any(
+                    feature = "windows-rust-text",
+                    all(feature = "windows-host", feature = "window-chrome")
+                ))]
                 rect: *rect,
             })
         }
@@ -365,7 +382,7 @@ impl WindowsBufferedPaint {
         self.update_target = update_target;
     }
 
-    #[cfg(all(feature = "windows-win32", feature = "window-chrome"))]
+    #[cfg(all(feature = "windows-host", feature = "window-chrome"))]
     pub(crate) unsafe fn prepare_caption_alpha(&mut self, buttons: RECT) {
         // GDI drawing does not preserve alpha. Keep the application opaque,
         // but let DWM own the actual caption-button pixels for every backdrop.
@@ -374,10 +391,18 @@ impl WindowsBufferedPaint {
             std::ptr::null(),
             255,
         );
-        windows_sys::Win32::UI::Controls::BufferedPaintClear(self.buffer as isize, &buttons);
+        let visible = RECT {
+            left: buttons.left.max(self.rect.left),
+            top: buttons.top.max(self.rect.top),
+            right: buttons.right.min(self.rect.right),
+            bottom: buttons.bottom.min(self.rect.bottom),
+        };
+        if visible.right > visible.left && visible.bottom > visible.top {
+            windows_sys::Win32::UI::Controls::BufferedPaintClear(self.buffer as isize, &visible);
+        }
     }
 
-    #[cfg(all(feature = "windows-win32", feature = "window-chrome"))]
+    #[cfg(all(feature = "windows-host", feature = "window-chrome"))]
     pub(crate) unsafe fn clear_background_alpha(&mut self, rect: RECT, background: Color) {
         let mut bits = std::ptr::null_mut();
         let mut stride = 0;
@@ -448,16 +473,16 @@ impl WindowsBufferedPaint {
 }
 
 /// Pixel budget of the per-thread paint band: 128 Ki pixels, 512 KiB BGRA.
-#[cfg_attr(not(feature = "windows-win32"), allow(dead_code))]
+#[cfg_attr(not(feature = "windows-host"), allow(dead_code))]
 const WINDOWS_PAINT_BAND_PIXELS: u32 = 128 * 1024;
 /// Very wide dirty areas keep a usable band height instead of the budget.
-#[cfg_attr(not(feature = "windows-win32"), allow(dead_code))]
+#[cfg_attr(not(feature = "windows-host"), allow(dead_code))]
 const WINDOWS_PAINT_BAND_MIN_ROWS: u32 = 32;
 
 /// A top-down 32-bit DIB section that composes one horizontal band of a dirty
 /// area off-screen. Each band reaches the window in a single `BitBlt`, so no
 /// pixel ever shows an erased or partially drawn state.
-#[cfg_attr(not(feature = "windows-win32"), allow(dead_code))]
+#[cfg_attr(not(feature = "windows-host"), allow(dead_code))]
 pub(crate) struct WindowsPaintBand {
     dc: HDC,
     bitmap: HBITMAP,
@@ -465,10 +490,11 @@ pub(crate) struct WindowsPaintBand {
     #[cfg_attr(not(feature = "windows-rust-text"), allow(dead_code))]
     bits: *mut u8,
     width: u32,
+    #[cfg(feature = "windows-rust-text")]
     rows: u32,
 }
 
-#[cfg_attr(not(feature = "windows-win32"), allow(dead_code))]
+#[cfg_attr(not(feature = "windows-host"), allow(dead_code))]
 impl WindowsPaintBand {
     fn rows_for_width(width: u32) -> u32 {
         (WINDOWS_PAINT_BAND_PIXELS / width.max(1)).max(WINDOWS_PAINT_BAND_MIN_ROWS)
@@ -517,6 +543,7 @@ impl WindowsPaintBand {
             previous,
             bits: bits.cast(),
             width,
+            #[cfg(feature = "windows-rust-text")]
             rows,
         })
     }
@@ -598,7 +625,7 @@ impl Drop for WindowsPaintBand {
 /// fits in a single band, so the whole update is presented at once. Returns
 /// `None` for taller updates, while a nested paint holds the band, or when it
 /// cannot be allocated; callers then use an update-sized buffered paint.
-#[cfg_attr(not(feature = "windows-win32"), allow(dead_code))]
+#[cfg_attr(not(feature = "windows-host"), allow(dead_code))]
 pub(crate) fn with_windows_paint_band<R>(
     reference: HDC,
     width: u32,
@@ -618,7 +645,7 @@ pub(crate) fn with_windows_paint_band<R>(
         }
         slot.as_mut().map(paint)
     });
-    #[cfg(feature = "windows-win32")]
+    #[cfg(feature = "windows-host")]
     if result.is_some() {
         schedule_idle_band_release();
     }
@@ -627,17 +654,17 @@ pub(crate) fn with_windows_paint_band<R>(
 
 /// Like uxtheme's own paint-buffer cache, the band is released once painting
 /// has been idle for this long.
-#[cfg(feature = "windows-win32")]
+#[cfg(feature = "windows-host")]
 const WINDOWS_PAINT_BAND_IDLE_MS: u32 = 1000;
 
-#[cfg(feature = "windows-win32")]
+#[cfg(feature = "windows-host")]
 thread_local! {
     static WINDOWS_PAINT_BAND_IDLE_TIMER: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// (Re)arms the thread timer that releases an idle band. Thread timers are
 /// dispatched by the UI thread's message loop to the callback below.
-#[cfg(feature = "windows-win32")]
+#[cfg(feature = "windows-host")]
 fn schedule_idle_band_release() {
     use windows_sys::Win32::UI::WindowsAndMessaging::SetTimer;
 
@@ -654,7 +681,7 @@ fn schedule_idle_band_release() {
     });
 }
 
-#[cfg(feature = "windows-win32")]
+#[cfg(feature = "windows-host")]
 unsafe extern "system" fn release_idle_band(
     _window: windows_sys::Win32::Foundation::HWND,
     _message: u32,
@@ -674,7 +701,7 @@ unsafe extern "system" fn release_idle_band(
 
 /// Drops this UI thread's paint band; the next paint allocates it again.
 /// A band that is presenting right now is kept.
-#[cfg(feature = "windows-win32")]
+#[cfg(feature = "windows-host")]
 pub(crate) fn release_windows_paint_band() {
     WINDOWS_PAINT_BAND.with(|slot| {
         if let Ok(mut slot) = slot.try_borrow_mut() {
@@ -828,25 +855,25 @@ fn color_to_argb(color: Color) -> u32 {
 }
 
 unsafe fn build_gdiplus_round_path(
-    left: i32,
-    top: i32,
-    right: i32,
-    bottom: i32,
-    radius: i32,
+    shape: &crate::render_protocol::RoundedRectPaint,
 ) -> *mut c_void {
     let mut path = std::ptr::null_mut();
     if GdipCreatePath(GDIP_FILL_MODE_ALTERNATE, &mut path) != 0 || path.is_null() {
         return std::ptr::null_mut();
     }
-    let w = right - left;
-    let h = bottom - top;
-    let r = radius.min(w / 2).min(h / 2).max(1);
-    let d = r * 2;
-    let ok = GdipAddPathArcI(path, left, top, d, d, 180.0, 90.0) == 0
-        && GdipAddPathArcI(path, right - d, top, d, d, 270.0, 90.0) == 0
-        && GdipAddPathArcI(path, right - d, bottom - d, d, d, 0.0, 90.0) == 0
-        && GdipAddPathArcI(path, left, bottom - d, d, d, 90.0, 90.0) == 0
-        && GdipClosePathFigure(path) == 0;
+    let (left, top) = (shape.x as f32, shape.y as f32);
+    let (w, h) = (shape.width as f32, shape.height as f32);
+    let d = shape.radius as f32 * 2.0;
+    let ok = if d == 0.0 {
+        GdipAddPathRectangle(path, left, top, w, h) == 0
+    } else {
+        let (right, bottom) = (left + w, top + h);
+        GdipAddPathArc(path, left, top, d, d, 180.0, 90.0) == 0
+            && GdipAddPathArc(path, right - d, top, d, d, 270.0, 90.0) == 0
+            && GdipAddPathArc(path, right - d, bottom - d, d, d, 0.0, 90.0) == 0
+            && GdipAddPathArc(path, left, bottom - d, d, d, 90.0, 90.0) == 0
+            && GdipClosePathFigure(path) == 0
+    };
     if !ok {
         let _ = GdipDeletePath(path);
         return std::ptr::null_mut();
@@ -856,27 +883,12 @@ unsafe fn build_gdiplus_round_path(
 
 unsafe fn draw_round_rect_antialiased(
     hdc: HDC,
-    rect: RECT,
+    shape: &crate::render_protocol::RoundedRectPaint,
     fill: Color,
     stroke: Option<Color>,
-    radius: i32,
-) -> bool {
-    draw_round_rect_antialiased_width(hdc, rect, fill, stroke, radius, 1.0)
-}
-
-unsafe fn draw_round_rect_antialiased_width(
-    hdc: HDC,
-    rect: RECT,
-    fill: Color,
-    stroke: Option<Color>,
-    radius: i32,
-    stroke_width: f32,
 ) -> bool {
     if ensure_gdiplus_startup().is_none() {
         return false;
-    }
-    if hdc.is_null() || rect.right <= rect.left || rect.bottom <= rect.top {
-        return true;
     }
     let mut graphics = std::ptr::null_mut();
     GdiFlush();
@@ -884,8 +896,13 @@ unsafe fn draw_round_rect_antialiased_width(
         return false;
     }
     let _ = GdipSetSmoothingMode(graphics, GDIP_SMOOTHING_MODE_ANTI_ALIAS);
-    let path =
-        build_gdiplus_round_path(rect.left, rect.top, rect.right, rect.bottom, radius.max(1));
+    // The shared path uses pixel edges. GDI+ defaults to integer centres,
+    // which would move the right/bottom pen onto the first clipped pixel.
+    if GdipSetPixelOffsetMode(graphics, GDIP_PIXEL_OFFSET_MODE_HALF) != 0 {
+        let _ = GdipDeleteGraphics(graphics);
+        return false;
+    }
+    let path = build_gdiplus_round_path(shape);
     if path.is_null() {
         let _ = GdipDeleteGraphics(graphics);
         return false;
@@ -899,11 +916,11 @@ unsafe fn draw_round_rect_antialiased_width(
     } else {
         ok = false;
     }
-    if let Some(stroke) = stroke.filter(|stroke| *stroke != fill) {
+    if let (Some(stroke), Some((_, width))) = (stroke, shape.stroke) {
         let mut pen = std::ptr::null_mut();
         if GdipCreatePen1(
             color_to_argb(stroke),
-            stroke_width,
+            width as f32,
             GDIP_UNIT_PIXEL,
             &mut pen,
         ) == 0
@@ -911,6 +928,8 @@ unsafe fn draw_round_rect_antialiased_width(
         {
             ok &= GdipDrawPath(graphics, pen, path) == 0;
             let _ = GdipDeletePen(pen);
+        } else {
+            ok = false;
         }
     }
     let _ = GdipDeletePath(path);
@@ -1102,7 +1121,7 @@ pub(crate) struct WindowsGdiResourceCache {
 }
 
 impl WindowsGdiResourceCache {
-    #[cfg(feature = "windows-win32")]
+    #[cfg(feature = "windows-host")]
     pub(crate) fn release_idle_memory(&self) {
         if let Ok(mut entries) = self.entries.lock() {
             entries.fonts = HashMap::new();
@@ -1117,13 +1136,33 @@ impl WindowsGdiResourceCache {
         }
     }
 
-    #[cfg(all(test, feature = "windows-rust-text", feature = "windows-win32"))]
+    #[cfg(all(test, feature = "windows-rust-text", feature = "windows-host"))]
     pub(crate) fn has_rust_text_resources(&self) -> bool {
         self.entries
             .lock()
             .unwrap()
             .rust_text
             .has_retained_resources()
+    }
+
+    #[cfg(all(
+        test,
+        feature = "windows-host",
+        feature = "native-smoke",
+        feature = "textbox",
+        feature = "label"
+    ))]
+    pub(crate) fn has_retained_text_resources(&self) -> bool {
+        let entries = self.entries.lock().unwrap();
+        #[cfg(feature = "windows-rust-text")]
+        if entries.rust_text.has_retained_resources() {
+            return true;
+        }
+        #[cfg(feature = "windows-directwrite")]
+        if entries.directwrite.has_bitmap() {
+            return true;
+        }
+        !entries.fonts.is_empty()
     }
 
     #[cfg(all(test, feature = "windows-rust-text"))]
@@ -1605,13 +1644,28 @@ pub(crate) fn windows_gdi_text_shaping_backend(
 pub(crate) fn windows_gdi_text_shaping_backend_with_resources(
     resources: WindowsGdiResourceCache,
 ) -> crate::native_input_visuals::NativeTextShapingBackend {
-    #[cfg(all(feature = "text-input-core", feature = "windows-win32"))]
+    // Display labels need native advances even in an application without an editor.
+    #[cfg(all(
+        feature = "windows-host",
+        any(
+            feature = "widgets-base",
+            feature = "widgets-input",
+            feature = "widgets-list"
+        )
+    ))]
     {
         return crate::native_input_visuals::NativeTextShapingBackend::platform(
             WindowsGdiTextShaper::with_resources(resources),
         );
     }
-    #[cfg(not(all(feature = "text-input-core", feature = "windows-win32")))]
+    #[cfg(not(all(
+        feature = "windows-host",
+        any(
+            feature = "widgets-base",
+            feature = "widgets-input",
+            feature = "widgets-list"
+        )
+    )))]
     {
         let _ = resources;
         crate::native_input_visuals::NativeTextShapingBackend::default()
@@ -1622,14 +1676,14 @@ pub(crate) fn windows_gdi_text_shaping_backend_with_resources(
 /// are created once, so the text engine and its font database, layout and
 /// glyph caches survive across measurements instead of being rebuilt for
 /// every string.
-#[cfg(all(feature = "text-input-core", feature = "windows-win32"))]
+#[cfg(feature = "windows-host")]
 struct WindowsGdiTextShaper {
     context: std::sync::Mutex<(Dpi, f32)>,
     resolver: WindowsGdiStyleResolver,
     resources: WindowsGdiResourceCache,
 }
 
-#[cfg(all(feature = "text-input-core", feature = "windows-win32"))]
+#[cfg(feature = "windows-host")]
 impl WindowsGdiTextShaper {
     fn with_resources(resources: WindowsGdiResourceCache) -> Self {
         Self {
@@ -1640,14 +1694,14 @@ impl WindowsGdiTextShaper {
     }
 }
 
-#[cfg(all(feature = "text-input-core", feature = "windows-win32"))]
+#[cfg(feature = "windows-host")]
 impl Default for WindowsGdiTextShaper {
     fn default() -> Self {
         Self::with_resources(WindowsGdiResourceCache::default())
     }
 }
 
-#[cfg(all(feature = "text-input-core", feature = "windows-win32"))]
+#[cfg(feature = "windows-host")]
 impl crate::native_input_visuals::NativeTextShaper for WindowsGdiTextShaper {
     fn set_context(&self, dpi: Dpi, typography_scale: f32) {
         *self
@@ -1674,17 +1728,7 @@ impl crate::native_input_visuals::NativeTextShaper for WindowsGdiTextShaper {
         dpi: Dpi,
         typography_scale: f32,
     ) -> Option<Size> {
-        let dc = WindowsGdiOwnedMemoryDc::new()?;
-        let mut style = self.resolver.resolve_text_style(semantic);
-        let typography_scale = typography_scale.max(0.5);
-        style.size *= typography_scale;
-        style.line_height *= typography_scale;
-        let layout = WindowsGdiTextLayout::with_dpi_scale_and_resources(
-            dc.0,
-            dpi.scale_factor(),
-            self.resources.clone(),
-        );
-        Some(layout.measure(text, &style, max_width))
+        self.measure_with_font(text, semantic, max_width, dpi, typography_scale, None)
     }
 
     fn measure_with_font(
@@ -1696,7 +1740,6 @@ impl crate::native_input_visuals::NativeTextShaper for WindowsGdiTextShaper {
         typography_scale: f32,
         font: Option<&crate::FontSpec>,
     ) -> Option<Size> {
-        let dc = WindowsGdiOwnedMemoryDc::new()?;
         let mut style = self.resolver.resolve_text_style(semantic);
         let typography_scale = typography_scale.max(0.5);
         style.size *= typography_scale;
@@ -1704,65 +1747,86 @@ impl crate::native_input_visuals::NativeTextShaper for WindowsGdiTextShaper {
         if let Some(font) = font {
             font.apply(&mut style);
         }
-        let layout = WindowsGdiTextLayout::with_dpi_scale_and_resources(
-            dc.0,
-            dpi.scale_factor(),
-            self.resources.clone(),
-        );
-        Some(layout.measure(text, &style, max_width))
+        // DirectWrite measures without a device context. Only the fallback
+        // and alternative paths need a temporary GDI measurement surface.
+        #[cfg(all(feature = "windows-directwrite", not(feature = "windows-rust-text")))]
+        let measured =
+            crate::windows_directwrite::measure_text(text, &style, max_width, dpi.scale_factor());
+        #[cfg(not(all(feature = "windows-directwrite", not(feature = "windows-rust-text"))))]
+        let measured = None;
+        let mut size = if let Some(size) = measured {
+            size
+        } else {
+            let dc = WindowsGdiOwnedMemoryDc::new()?;
+            let layout = WindowsGdiTextLayout::with_dpi_scale_and_resources(
+                dc.0,
+                dpi.scale_factor(),
+                self.resources.clone(),
+            );
+            layout.measure(text, &style, max_width)
+        };
+        if max_width == 0 && semantic.wrap == crate::TextWrap::NoWrap && size.width > 0 {
+            // Intrinsic View bounds also clip the final raster. The trailing
+            // subpixel sample can reach one physical pixel past the advance.
+            size.width = size.width.saturating_add(1);
+        }
+        Some(size)
     }
 
+    #[cfg(feature = "text-input-core")]
     fn shape_line(&self, text: &str) -> Option<crate::native_input_visuals::NativeShapedTextLine> {
-        #[cfg(feature = "windows-rust-text")]
-        {
-            let (dpi, typography_scale) = *self.context.lock().ok()?;
-            let mut style =
-                WindowsGdiStyleResolver::default().resolve_text_style(SemanticTextStyle::body());
-            style.size *= typography_scale;
-            style.line_height *= typography_scale;
-            style.wrap = crate::TextWrap::NoWrap;
-            style.ellipsis = false;
-            return self.resources.entries.lock().ok()?.rust_text.shape_line(
-                text,
-                &style,
-                dpi.scale_factor(),
-            );
-        }
-        #[cfg(not(feature = "windows-rust-text"))]
-        shape_windows_gdi_text_line(text)
+        self.shape_line_with_font(text, None)
     }
+
+    #[cfg(feature = "text-input-core")]
     fn shape_line_with_font(
         &self,
         text: &str,
         font: Option<&crate::FontSpec>,
     ) -> Option<crate::native_input_visuals::NativeShapedTextLine> {
-        #[cfg(feature = "windows-rust-text")]
-        {
-            let (dpi, typography_scale) = *self.context.lock().ok()?;
-            let mut style =
-                WindowsGdiStyleResolver::default().resolve_text_style(SemanticTextStyle::body());
-            style.size *= typography_scale;
-            style.line_height *= typography_scale;
-            if let Some(font) = font {
-                font.apply(&mut style);
-            }
-            style.wrap = crate::TextWrap::NoWrap;
-            style.ellipsis = false;
-            return self.resources.entries.lock().ok()?.rust_text.shape_line(
-                text,
-                &style,
-                dpi.scale_factor(),
-            );
+        let (dpi, typography_scale) = *self.context.lock().ok()?;
+        let mut style = self.resolver.resolve_text_style(SemanticTextStyle::body());
+        style.size *= typography_scale;
+        style.line_height *= typography_scale;
+        if let Some(font) = font {
+            font.apply(&mut style);
         }
-        #[cfg(not(feature = "windows-rust-text"))]
-        shape_windows_gdi_text_line(text)
+        style.wrap = crate::TextWrap::NoWrap;
+        style.ellipsis = false;
+        let scale = dpi.scale_factor();
+        #[cfg(feature = "windows-rust-text")]
+        if let Some(line) = self
+            .resources
+            .entries
+            .lock()
+            .ok()?
+            .rust_text
+            .shape_line(text, &style, scale)
+        {
+            return Some(line);
+        }
+        #[cfg(feature = "windows-directwrite")]
+        if let Some(line) = crate::windows_directwrite::shape_line(text, &style, scale) {
+            return Some(line);
+        }
+        shape_uniscribe_line(text, &style, scale)
     }
 }
 
-#[cfg(all(feature = "text-input-core", feature = "windows-win32"))]
+#[cfg(all(feature = "text-input-core", feature = "windows-host"))]
 #[allow(dead_code)]
 pub(crate) fn shape_windows_gdi_text_line(
     text: &str,
+) -> Option<crate::native_input_visuals::NativeShapedTextLine> {
+    let style = WindowsGdiStyleResolver::default().resolve_text_style(SemanticTextStyle::body());
+    shape_uniscribe_line(text, &style, 1.0)
+}
+
+#[cfg(all(feature = "text-input-core", feature = "windows-host"))]
+fn shape_uniscribe_line(
+    text: &str,
+    style: &TextStyle,
+    scale: f32,
 ) -> Option<crate::native_input_visuals::NativeShapedTextLine> {
     use crate::native_input_visuals::{
         NativeShapedTextCaret, NativeShapedTextCluster, NativeShapedTextLine,
@@ -1772,8 +1836,7 @@ pub(crate) fn shape_windows_gdi_text_line(
         return None;
     }
     let dc = WindowsGdiOwnedMemoryDc::new()?;
-    let style = WindowsGdiStyleResolver::default().resolve_text_style(SemanticTextStyle::body());
-    with_font(dc.0, &style, 1.0, |font_dc| {
+    with_font(dc.0, style, scale, |font_dc| {
         let wide = text.encode_utf16().collect::<Vec<_>>();
         let character_count = i32::try_from(wide.len()).ok()?;
         let glyph_capacity = character_count
@@ -1806,18 +1869,13 @@ pub(crate) fn shape_windows_gdi_text_line(
             return None;
         }
         let boundaries = crate::native_text_edit::grapheme_boundaries(text);
-        let utf16_offsets = boundaries
-            .iter()
-            .map(|index| {
-                i32::try_from(
-                    text.chars()
-                        .take(*index)
-                        .map(char::len_utf16)
-                        .sum::<usize>(),
-                )
-                .ok()
-            })
-            .collect::<Option<Vec<_>>>()?;
+        let mut utf16_offsets = Vec::with_capacity(boundaries.len());
+        let mut offset = 0;
+        utf16_offsets.push(offset);
+        for group in unicode_segmentation::UnicodeSegmentation::graphemes(text, true) {
+            offset += group.encode_utf16().count() as i32;
+            utf16_offsets.push(offset);
+        }
         let mut clusters = Vec::with_capacity(boundaries.len().saturating_sub(1));
         for (scalar, utf16) in boundaries.windows(2).zip(utf16_offsets.windows(2)) {
             let mut start_x = 0;
@@ -1884,10 +1942,10 @@ pub(crate) fn shape_windows_gdi_text_line(
     })
 }
 
-#[cfg(all(feature = "text-input-core", feature = "windows-win32"))]
+#[cfg(feature = "windows-host")]
 struct WindowsGdiOwnedMemoryDc(HDC);
 
-#[cfg(all(feature = "text-input-core", feature = "windows-win32"))]
+#[cfg(feature = "windows-host")]
 impl WindowsGdiOwnedMemoryDc {
     fn new() -> Option<Self> {
         let dc = unsafe { CreateCompatibleDC(std::ptr::null_mut()) };
@@ -1895,7 +1953,7 @@ impl WindowsGdiOwnedMemoryDc {
     }
 }
 
-#[cfg(all(feature = "text-input-core", feature = "windows-win32"))]
+#[cfg(feature = "windows-host")]
 impl Drop for WindowsGdiOwnedMemoryDc {
     fn drop(&mut self) {
         if !self.0.is_null() {
@@ -1906,10 +1964,10 @@ impl Drop for WindowsGdiOwnedMemoryDc {
     }
 }
 
-#[cfg(all(feature = "text-input-core", feature = "windows-win32"))]
+#[cfg(all(feature = "text-input-core", feature = "windows-host"))]
 struct WindowsUniscribeAnalysis(*mut c_void);
 
-#[cfg(all(feature = "text-input-core", feature = "windows-win32"))]
+#[cfg(all(feature = "text-input-core", feature = "windows-host"))]
 impl Drop for WindowsUniscribeAnalysis {
     fn drop(&mut self) {
         if !self.0.is_null() {
@@ -2232,7 +2290,7 @@ impl WindowsGdiDrawSink {
         self.draw_plan(plan);
     }
 
-    #[cfg_attr(not(feature = "windows-win32"), allow(dead_code))]
+    #[cfg_attr(not(feature = "windows-host"), allow(dead_code))]
     /// Replays only the commands that can touch `area` into a paint band,
     /// compositing Rust text straight into the band's pixels.
     pub(crate) fn draw_native_plan_band(
@@ -2262,7 +2320,7 @@ impl WindowsGdiDrawSink {
 
     /// Replays only the commands that can touch `area` into a buffered paint
     /// covering that area.
-    #[cfg_attr(not(feature = "windows-win32"), allow(dead_code))]
+    #[cfg_attr(not(feature = "windows-host"), allow(dead_code))]
     pub(crate) fn draw_native_plan_buffered_within(
         &mut self,
         plan: &NativeDrawPlan,
@@ -2312,14 +2370,15 @@ impl WindowsGdiDrawSink {
     fn draw_round_rect(
         &mut self,
         rect: Rect,
-        fill: NativeDrawFill,
-        stroke: Option<NativeDrawFill>,
         radius: i32,
+        shape: crate::render_protocol::RoundedRectPaint,
     ) {
         if self.renderer.hdc().is_null() {
             return;
         }
         let rect = to_win_rect(rect);
+        let fill = shape.fill;
+        let stroke = shape.stroke.map(|(color, _)| color);
         let source_fill = self
             .palette
             .resolve_source_fill_with_contrast(fill, self.high_contrast);
@@ -2328,13 +2387,7 @@ impl WindowsGdiDrawSink {
                 .resolve_source_fill_with_contrast(stroke, self.high_contrast)
         });
         if unsafe {
-            draw_round_rect_antialiased(
-                self.renderer.hdc(),
-                rect,
-                source_fill,
-                source_stroke,
-                radius,
-            )
+            draw_round_rect_antialiased(self.renderer.hdc(), &shape, source_fill, source_stroke)
         } {
             return;
         }
@@ -2365,8 +2418,8 @@ impl WindowsGdiDrawSink {
                 rect.top,
                 rect.right,
                 rect.bottom,
-                radius.max(1) * 2,
-                radius.max(1) * 2,
+                radius.max(0).saturating_mul(2),
+                radius.max(0).saturating_mul(2),
             );
         }
     }
@@ -2838,7 +2891,7 @@ impl NativeDrawCommandSink for WindowsBufferedDrawSink<'_, '_> {
 }
 
 /// Clip changes always run so nested clips stay balanced.
-#[cfg_attr(not(feature = "windows-win32"), allow(dead_code))]
+#[cfg_attr(not(feature = "windows-host"), allow(dead_code))]
 fn draw_commands_within(sink: &mut impl NativeDrawCommandSink, plan: &NativeDrawPlan, area: Rect) {
     for command in &plan.commands {
         if command
@@ -2914,45 +2967,12 @@ impl NativeDrawCommandSink for WindowsGdiDrawSink {
                     Polygon(self.renderer.hdc(), points.as_ptr(), points.len() as i32);
                 }
             }
-            NativeDrawCommand::RoundRect {
-                rect,
-                fill,
-                stroke,
-                radius,
-            } => self.draw_round_rect(*rect, *fill, *stroke, *radius),
-            NativeDrawCommand::StyledRoundRect {
-                rect,
-                fill,
-                stroke,
-                width,
-                radius,
-            } => {
-                let inset = (*width).max(1) / 2;
-                let inner = Rect {
-                    x: rect.x + inset,
-                    y: rect.y + inset,
-                    width: rect.width.saturating_sub(inset * 2),
-                    height: rect.height.saturating_sub(inset * 2),
-                };
-                let fill = self
-                    .palette
-                    .resolve_source_fill_with_contrast(*fill, self.high_contrast);
-                let stroke = self
-                    .palette
-                    .resolve_source_fill_with_contrast(*stroke, self.high_contrast);
-                unsafe {
-                    draw_round_rect_antialiased_width(
-                        self.renderer.hdc(),
-                        to_win_rect(inner),
-                        fill,
-                        Some(stroke),
-                        radius.saturating_sub(inset),
-                        (*width).max(1) as f32,
-                    );
+            NativeDrawCommand::RoundRect { rect, radius, .. }
+            | NativeDrawCommand::StyledRoundRect { rect, radius, .. }
+            | NativeDrawCommand::RoundFill { rect, radius, .. } => {
+                if let Some(shape) = command.rounded_rect_paint() {
+                    self.draw_round_rect(*rect, *radius, shape);
                 }
-            }
-            NativeDrawCommand::RoundFill { rect, fill, radius } => {
-                self.draw_round_rect(*rect, *fill, None, *radius);
             }
             NativeDrawCommand::Text(command) => self.draw_text_command(command),
             #[cfg(feature = "password-box")]
@@ -2963,9 +2983,13 @@ impl NativeDrawCommandSink for WindowsGdiDrawSink {
                         .with_font_override(command.font.clone()),
                 );
             }
-            #[cfg(feature = "custom-icons")]
+            #[cfg(feature = "static-icons")]
             NativeDrawCommand::VectorIcon(command) => {
-                match command.image(self.palette.resolve(command.color), self.high_contrast) {
+                match command.image_at_scale(
+                    self.palette.resolve(command.color),
+                    self.high_contrast,
+                    1.0,
+                ) {
                     Ok(image) => self.draw_image_command(&image),
                     Err(error) => {
                         eprintln!("ZSUI icon resource: {error}");
@@ -3405,7 +3429,7 @@ mod tests {
         );
     }
 
-    #[cfg(all(feature = "text-input-core", feature = "windows-win32"))]
+    #[cfg(all(feature = "text-input-core", feature = "windows-host"))]
     #[test]
     fn uniscribe_shaping_reports_proportional_and_bidirectional_geometry() {
         let proportional = shape_windows_gdi_text_line("iiiiWW")
@@ -3547,7 +3571,7 @@ mod tests {
     #[test]
     #[cfg(all(
         feature = "text-input-core",
-        feature = "windows-win32",
+        feature = "windows-host",
         feature = "windows-rust-text"
     ))]
     fn view_text_measurement_reuses_one_text_engine_with_installed_fonts() {
@@ -3871,7 +3895,7 @@ mod tests {
 #[cfg(all(
     test,
     feature = "text-input-core",
-    feature = "windows-win32",
+    feature = "windows-host",
     feature = "windows-rust-text"
 ))]
 mod input_raster_geometry_tests {

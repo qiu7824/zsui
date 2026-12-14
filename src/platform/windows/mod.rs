@@ -232,6 +232,8 @@ include!("text/composition.rs");
 include!("timer.rs");
 include!("dpi.rs");
 include!("tests.rs");
+#[cfg(all(test, feature = "native-smoke", feature = "textbox", feature = "label"))]
+mod frame_lifecycle_tests;
 #[cfg(all(
     test,
     feature = "windows-shell",

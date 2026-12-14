@@ -525,58 +525,39 @@ impl NativeDrawCommandSink for LinuxLiteDrawSink<'_> {
                     );
                 }
             }
-            NativeDrawCommand::RoundRect {
-                rect,
-                fill,
-                stroke,
-                radius,
-            } => {
-                self.fill_round_color(
-                    *rect,
-                    *radius as f32,
-                    self.palette.resolve_source_fill(*fill),
-                );
-                if let (Some(stroke), Some(path)) = (stroke, self.round_path(*rect, *radius as f32))
-                {
-                    self.stroke_path_color(&path, self.palette.resolve_source_fill(*stroke), 1.0);
-                }
-            }
-            NativeDrawCommand::StyledRoundRect {
-                rect,
-                fill,
-                stroke,
-                radius,
-                width,
-            } => {
-                let inset = (*width).max(1) / 2;
-                let rect = &Rect {
-                    x: rect.x + inset,
-                    y: rect.y + inset,
-                    width: rect.width.saturating_sub(inset * 2),
-                    height: rect.height.saturating_sub(inset * 2),
+            NativeDrawCommand::RoundRect { .. }
+            | NativeDrawCommand::StyledRoundRect { .. }
+            | NativeDrawCommand::RoundFill { .. } => {
+                let Some(paint) = command.rounded_rect_paint() else {
+                    return;
                 };
-                let radius = &radius.saturating_sub(inset);
-                let stroke = &Some(*stroke);
-
-                self.fill_round_color(
-                    *rect,
-                    *radius as f32,
-                    self.palette.resolve_source_fill(*fill),
+                let scale = self.scale_factor;
+                let Some(rect) = SkRect::from_xywh(
+                    paint.x as f32 * scale,
+                    (paint.y + f64::from(self.origin_y)) as f32 * scale,
+                    paint.width as f32 * scale,
+                    paint.height as f32 * scale,
+                ) else {
+                    return;
+                };
+                let Some(path) = rounded_path(rect, paint.radius as f32 * scale) else {
+                    return;
+                };
+                self.pixmap.fill_path(
+                    &path,
+                    &Self::paint(self.palette.resolve_source_fill(paint.fill)),
+                    FillRule::Winding,
+                    Transform::identity(),
+                    self.mask.as_ref(),
                 );
-                if let (Some(stroke), Some(path)) = (stroke, self.round_path(*rect, *radius as f32))
-                {
+                if let Some((stroke, width)) = paint.stroke {
                     self.stroke_path_color(
                         &path,
-                        self.palette.resolve_source_fill(*stroke),
-                        (*width).max(1) as f32,
+                        self.palette.resolve_source_fill(stroke),
+                        width as f32,
                     );
                 }
             }
-            NativeDrawCommand::RoundFill { rect, fill, radius } => self.fill_round_color(
-                *rect,
-                *radius as f32,
-                self.palette.resolve_source_fill(*fill),
-            ),
             NativeDrawCommand::Text(command) => self.draw_text_command(command),
             #[cfg(feature = "password-box")]
             NativeDrawCommand::SecureText(command) => {
@@ -586,11 +567,12 @@ impl NativeDrawCommandSink for LinuxLiteDrawSink<'_> {
                         .with_font_override(command.font.clone()),
                 );
             }
-            #[cfg(feature = "custom-icons")]
+            #[cfg(feature = "static-icons")]
             NativeDrawCommand::VectorIcon(command) => {
-                match command.image(
+                match command.image_at_scale(
                     self.palette.resolve(command.color),
                     self.palette.high_contrast,
+                    f64::from(self.scale_factor),
                 ) {
                     Ok(image) => self.draw_image(&image),
                     Err(error) => {

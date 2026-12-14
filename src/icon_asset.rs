@@ -1,10 +1,11 @@
-//! Explicit, self-contained vector icon resources with bounded raster caching.
+//! Application-owned mask, path and SVG resources with bounded raster caching.
 use crate::{
     Color, NativeDrawImageCommand, NativeIconColorMode, Rect, ZsImageFrame, ZsImageFrameId,
     ZsuiError, ZsuiResult,
 };
 use serde::{Deserialize, Serialize};
 use std::{
+    borrow::Cow,
     collections::VecDeque,
     sync::{Arc, Mutex},
 };
@@ -12,19 +13,43 @@ use std::{
 /// Stable identity assigned by the resource owner.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct IconAssetId(pub u64);
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct AssetDeclaration {
     id: IconAssetId,
-    svg: String,
+    #[serde(flatten)]
+    source: IconData,
     license: String,
 }
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum IconData {
+    Masks(Cow<'static, [u8]>),
+    #[cfg(feature = "path-icons")]
+    Path {
+        width: f32,
+        height: f32,
+        segments: Vec<IconPathSegment>,
+    },
+    #[cfg(feature = "custom-icons")]
+    Svg(String),
+}
+
+enum PreparedIcon {
+    Masks,
+    #[cfg(feature = "path-icons")]
+    Path(tiny_skia::Path),
+    #[cfg(feature = "custom-icons")]
+    Svg(Box<resvg::usvg::Tree>),
+}
+
 struct AssetInner {
     declaration: AssetDeclaration,
-    tree: resvg::usvg::Tree,
+    prepared: PreparedIcon,
     cache: Mutex<VecDeque<((u32, u32, Color, bool), ZsImageFrame)>>,
 }
 
-/// A validated SVG resource. Parsing happens once; no URLs or external files are loaded.
+/// A validated icon. Clones share the source and bounded raster cache.
+/// Embedded alpha masks do not require an SVG or path renderer.
 #[derive(Clone)]
 pub struct IconAsset(Arc<AssetInner>);
 impl std::fmt::Debug for IconAsset {
@@ -49,13 +74,52 @@ impl Serialize for IconAsset {
 impl<'de> Deserialize<'de> for IconAsset {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let declaration = AssetDeclaration::deserialize(deserializer)?;
-        Self::from_svg(declaration.id, &declaration.svg, declaration.license)
-            .map_err(serde::de::Error::custom)
+        let AssetDeclaration {
+            id,
+            source,
+            license,
+        } = declaration;
+        match source {
+            IconData::Masks(bytes) => Self::from_mask_pack(id, bytes, license),
+            #[cfg(feature = "path-icons")]
+            IconData::Path {
+                width,
+                height,
+                segments,
+            } => Self::from_path(id, width, height, &segments, license),
+            #[cfg(feature = "custom-icons")]
+            IconData::Svg(svg) => Self::from_svg(id, &svg, license),
+        }
+        .map_err(serde::de::Error::custom)
     }
 }
 
 impl IconAsset {
+    fn build(
+        id: IconAssetId,
+        license: String,
+        source: IconData,
+        prepared: PreparedIcon,
+    ) -> ZsuiResult<Self> {
+        if license.trim().is_empty() {
+            return Err(ZsuiError::invalid_spec(
+                "icon.license",
+                "resource license or ownership declaration is required",
+            ));
+        }
+        Ok(Self(Arc::new(AssetInner {
+            declaration: AssetDeclaration {
+                id,
+                license,
+                source,
+            },
+            prepared,
+            cache: Mutex::new(VecDeque::new()),
+        })))
+    }
+
     /// Loads a bounded SVG file explicitly selected by the application.
+    #[cfg(feature = "custom-icons")]
     pub fn from_svg_file(
         id: IconAssetId,
         path: impl AsRef<std::path::Path>,
@@ -76,17 +140,12 @@ impl IconAsset {
     }
     /// Parses an SVG icon of at most 256 KiB and 4,096 elements.
     /// Text, images, scripting, animations, external references and filters are rejected.
+    #[cfg(feature = "custom-icons")]
     pub fn from_svg(id: IconAssetId, svg: &str, license: impl Into<String>) -> ZsuiResult<Self> {
         if svg.len() > 256 * 1024 {
             return Err(ZsuiError::invalid_spec("icon.svg", "SVG exceeds 256 KiB"));
         }
         let license = license.into();
-        if license.trim().is_empty() {
-            return Err(ZsuiError::invalid_spec(
-                "icon.license",
-                "resource license or ownership declaration is required",
-            ));
-        }
         let xml = roxmltree::Document::parse(svg)
             .map_err(|error| ZsuiError::invalid_spec("icon.svg", error.to_string()))?;
         if xml.root_element().tag_name().name() != "svg" {
@@ -150,15 +209,12 @@ impl IconAsset {
                 "view size exceeds 4096 logical units",
             ));
         }
-        Ok(Self(Arc::new(AssetInner {
-            declaration: AssetDeclaration {
-                id,
-                svg: svg.into(),
-                license,
-            },
-            tree,
-            cache: Mutex::new(VecDeque::new()),
-        })))
+        Self::build(
+            id,
+            license,
+            IconData::Svg(svg.into()),
+            PreparedIcon::Svg(Box::new(tree)),
+        )
     }
     /// Identity supplied by the resource owner.
     pub fn id(&self) -> IconAssetId {
@@ -182,6 +238,9 @@ impl IconAsset {
                 "raster icon dimensions must be between 1 and 512 pixels",
             ));
         }
+        // A mask contains coverage only. Original and theme-aware requests
+        // both use the caller's color, including high-contrast overrides.
+        let original = original && !matches!(self.0.prepared, PreparedIcon::Masks);
         let key = (width, height, tint, original);
         if let Ok(mut cache) = self.0.cache.lock() {
             if let Some(index) = cache.iter().position(|entry| entry.0 == key) {
@@ -191,16 +250,43 @@ impl IconAsset {
                 return Ok(image);
             }
         }
-        let mut pixmap = tiny_skia::Pixmap::new(width, height)
-            .ok_or_else(|| ZsuiError::host("icon.raster", "could not allocate icon surface"))?;
-        let size = self.0.tree.size();
-        let scale = (width as f32 / size.width()).min(height as f32 / size.height());
-        let transform = tiny_skia::Transform::from_scale(scale, scale).post_translate(
-            (width as f32 - size.width() * scale) / 2.0,
-            (height as f32 - size.height() * scale) / 2.0,
-        );
-        resvg::render(&self.0.tree, transform, &mut pixmap.as_mut());
-        let mut bgra = pixmap.take();
+        let mut bgra = match (&self.0.declaration.source, &self.0.prepared) {
+            (IconData::Masks(data), PreparedIcon::Masks) => mask::render(data, width, height)?,
+            #[cfg(feature = "path-icons")]
+            (
+                IconData::Path {
+                    width: w,
+                    height: h,
+                    ..
+                },
+                PreparedIcon::Path(path),
+            ) => {
+                let mut pixmap = new_pixmap(width, height)?;
+                let transform = fit(width, height, *w, *h);
+                let mut paint = tiny_skia::Paint::default();
+                paint.set_color_rgba8(0, 0, 0, 255);
+                pixmap.fill_path(path, &paint, tiny_skia::FillRule::Winding, transform, None);
+                pixmap.take()
+            }
+            #[cfg(feature = "custom-icons")]
+            (IconData::Svg(_), PreparedIcon::Svg(tree)) => {
+                let mut pixmap = new_pixmap(width, height)?;
+                let size = tree.size();
+                resvg::render(
+                    tree,
+                    fit(width, height, size.width(), size.height()),
+                    &mut pixmap.as_mut(),
+                );
+                pixmap.take()
+            }
+            #[cfg(feature = "path-icons")]
+            _ => {
+                return Err(ZsuiError::host(
+                    "icon.raster",
+                    "icon data does not match its prepared source",
+                ))
+            }
+        };
         for pixel in bgra.chunks_exact_mut(4) {
             if original {
                 pixel.swap(0, 2);
@@ -219,6 +305,10 @@ impl IconAsset {
             bgra,
         )?;
         if let Ok(mut cache) = self.0.cache.lock() {
+            // Other threads can finish rasterizing the same key in parallel.
+            if let Some((_, existing)) = cache.iter().find(|entry| entry.0 == key) {
+                return Ok(existing.clone());
+            }
             cache.push_back((key, image.clone()));
             while cache.len() > 16
                 || cache
@@ -232,11 +322,37 @@ impl IconAsset {
         }
         Ok(image)
     }
+
+    /// Releases decoded variants. Existing drawing plans retain their own frames.
+    pub fn clear_raster_cache(&self) {
+        if let Ok(mut cache) = self.0.cache.lock() {
+            *cache = VecDeque::new();
+        }
+    }
 }
 
-#[cfg(test)]
+#[path = "icon_mask.rs"]
+mod mask;
+
+#[cfg(feature = "path-icons")]
+fn new_pixmap(width: u32, height: u32) -> ZsuiResult<tiny_skia::Pixmap> {
+    tiny_skia::Pixmap::new(width, height)
+        .ok_or_else(|| ZsuiError::host("icon.raster", "could not allocate icon surface"))
+}
+
+#[cfg(feature = "path-icons")]
+fn fit(width: u32, height: u32, w: f32, h: f32) -> tiny_skia::Transform {
+    let scale = (width as f32 / w).min(height as f32 / h);
+    tiny_skia::Transform::from_scale(scale, scale).post_translate(
+        (width as f32 - w * scale) / 2.0,
+        (height as f32 - h * scale) / 2.0,
+    )
+}
+
+#[cfg(all(test, feature = "path-icons"))]
 mod tests {
     use super::*;
+    #[cfg(feature = "custom-icons")]
     #[test]
     fn custom_icons_preserve_tint_alpha_and_bounded_cache_identity() {
         let asset=IconAsset::from_svg(IconAssetId(2),r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20"><circle cx="10" cy="10" r="8"/></svg>"#,"Application-owned").unwrap();
@@ -259,6 +375,7 @@ mod tests {
                 <= 1024 * 1024
         );
     }
+    #[cfg(feature = "custom-icons")]
     #[test]
     fn custom_svg_rejects_external_or_executable_resources() {
         for content in [
@@ -280,6 +397,7 @@ mod tests {
         )
         .is_err());
     }
+    #[cfg(feature = "path-icons")]
     #[test]
     fn typed_paths_serialize_with_validation_and_no_runtime_resource_state() {
         let asset = IconAsset::from_path(
@@ -337,13 +455,19 @@ pub struct NativeDrawVectorIcon {
     pub color_mode: NativeIconColorMode,
 }
 impl NativeDrawVectorIcon {
-    pub(crate) fn image(
+    pub(crate) fn image_at_scale(
         &self,
         semantic: Color,
         high_contrast: bool,
+        backing_scale: f64,
     ) -> ZsuiResult<NativeDrawImageCommand> {
-        let width = self.bounds.width.max(1) as u32;
-        let height = self.bounds.height.max(1) as u32;
+        // AppKit, GTK and Winit draw in logical units. Win32 plans already
+        // contain physical coordinates, so that host passes one.
+        let scale = backing_scale
+            .max(0.1)
+            .min(512.0 / f64::from(self.bounds.width.max(self.bounds.height).max(1)));
+        let pixels = |v: i32| (f64::from(v.max(1)) * scale).round().max(1.0) as u32;
+        let (width, height) = (pixels(self.bounds.width), pixels(self.bounds.height));
         let image = self.asset.rasterize(
             width,
             height,
@@ -368,7 +492,8 @@ impl NativeDrawVectorIcon {
 }
 
 /// Typed path operations in a vector icon's logical coordinate system.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg(feature = "path-icons")]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub enum IconPathSegment {
     Move(f32, f32),
     Line(f32, f32),
@@ -376,8 +501,10 @@ pub enum IconPathSegment {
     Quadratic(f32, f32, f32, f32),
     Close,
 }
+
+#[cfg(feature = "path-icons")]
 impl IconAsset {
-    /// Creates a filled vector path through the same validated SVG pipeline.
+    /// Creates a nonzero-winding filled path without generating or parsing XML.
     pub fn from_path(
         id: IconAssetId,
         width: f32,
@@ -385,43 +512,50 @@ impl IconAsset {
         path: &[IconPathSegment],
         license: impl Into<String>,
     ) -> ZsuiResult<Self> {
-        if !width.is_finite()
-            || !height.is_finite()
-            || width <= 0.0
-            || height <= 0.0
+        let valid_size = |v: f32| v.is_finite() && v > 0.0 && v <= 4096.0;
+        if !valid_size(width)
+            || !valid_size(height)
             || path.len() > 16384
+            || !matches!(path.first(), Some(IconPathSegment::Move(..)))
         {
             return Err(ZsuiError::invalid_spec(
                 "icon.path",
-                "invalid path size or segment count",
+                "expected a bounded view box and a path starting with Move",
             ));
         }
-        let mut data = String::new();
+        let mut builder = tiny_skia::PathBuilder::new();
         for segment in path {
-            use std::fmt::Write;
+            use IconPathSegment::*;
             match *segment {
-                IconPathSegment::Move(x, y) => write!(data, "M{x} {y} "),
-                IconPathSegment::Line(x, y) => write!(data, "L{x} {y} "),
-                IconPathSegment::Cubic(a, b, c, d, x, y) => {
-                    write!(data, "C{a} {b} {c} {d} {x} {y} ")
+                Move(x, y) if x.is_finite() && y.is_finite() => builder.move_to(x, y),
+                Line(x, y) if x.is_finite() && y.is_finite() => builder.line_to(x, y),
+                Cubic(a, b, c, d, x, y) if [a, b, c, d, x, y].iter().all(|n| n.is_finite()) => {
+                    builder.cubic_to(a, b, c, d, x, y)
                 }
-                IconPathSegment::Quadratic(a, b, x, y) => write!(data, "Q{a} {b} {x} {y} "),
-                IconPathSegment::Close => write!(data, "Z "),
+                Quadratic(a, b, x, y) if [a, b, x, y].iter().all(|n| n.is_finite()) => {
+                    builder.quad_to(a, b, x, y)
+                }
+                Close => builder.close(),
+                _ => {
+                    return Err(ZsuiError::invalid_spec(
+                        "icon.path",
+                        "path coordinates must be finite",
+                    ))
+                }
             }
-            .map_err(|error| ZsuiError::invalid_spec("icon.path", error.to_string()))?;
         }
-        if data.contains("NaN") || data.contains("inf") {
-            return Err(ZsuiError::invalid_spec(
-                "icon.path",
-                "path coordinates must be finite",
-            ));
-        }
-        Self::from_svg(
+        let prepared = builder
+            .finish()
+            .ok_or_else(|| ZsuiError::invalid_spec("icon.path", "empty or invalid path"))?;
+        Self::build(
             id,
-            &format!(
-                r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}"><path d="{data}"/></svg>"#
-            ),
-            license,
+            license.into(),
+            IconData::Path {
+                width,
+                height,
+                segments: path.to_vec(),
+            },
+            PreparedIcon::Path(prepared),
         )
     }
 }

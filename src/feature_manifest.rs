@@ -64,7 +64,7 @@ impl ZsuiCargoFeature {
 }
 
 pub fn zsui_default_feature_names() -> Vec<&'static str> {
-    vec!["window", "button", "label"]
+    vec!["window", "button", "label", "clipboard"]
 }
 
 pub fn zsui_optional_dependency_feature_names() -> Vec<&'static str> {
@@ -156,12 +156,28 @@ pub fn zsui_feature_manifest() -> Vec<ZsuiCargoFeature> {
             "standalone semantic icon surface with platform-owned metrics and native icon sources",
         ),
         ZsuiCargoFeature::new(
+            "static-icons",
+            Widget,
+            false,
+            Vec::new(),
+            vec!["icon"],
+            "application-owned, theme-tinted alpha masks without a runtime SVG parser",
+        ),
+        ZsuiCargoFeature::new(
+            "path-icons",
+            Widget,
+            false,
+            vec!["tiny-skia"],
+            vec!["static-icons"],
+            "typed filled paths rasterized directly without SVG or XML",
+        ),
+        ZsuiCargoFeature::new(
             "custom-icons",
             Widget,
             false,
-            vec!["resvg", "roxmltree", "tiny-skia"],
-            vec!["icon"],
-            "typed application-owned SVG and vector resources with validated input and bounded raster caches",
+            vec!["resvg", "roxmltree"],
+            vec!["path-icons"],
+            "validated SVG input and build-time compilation to multi-resolution alpha masks",
         ),
         ZsuiCargoFeature::new(
             "flyout",
@@ -207,9 +223,9 @@ pub fn zsui_feature_manifest() -> Vec<ZsuiCargoFeature> {
             "text-input-core",
             Widget,
             false,
-            vec!["unicode-segmentation"],
+            vec!["unicode-bidi", "unicode-segmentation", "arboard"],
             vec!["widgets-input"],
-            "shared Unicode grapheme editing plus target-native shaped caret, visual navigation and hit geometry",
+            "shared Unicode editing, native desktop text clipboard, shaped caret, navigation and hit geometry",
         ),
         ZsuiCargoFeature::new(
             "widgets-list",
@@ -590,7 +606,7 @@ pub fn zsui_feature_manifest() -> Vec<ZsuiCargoFeature> {
         ZsuiCargoFeature::new(
             "clipboard",
             Service,
-            false,
+            true,
             vec!["arboard"],
             Vec::new(),
             "system UTF-8 text and validated RGBA image clipboard bridge; file lists remain backend-gated",
@@ -728,12 +744,20 @@ pub fn zsui_feature_manifest() -> Vec<ZsuiCargoFeature> {
             "Windows GDI renderer, text layout and no-flicker paint foundation",
         ),
         ZsuiCargoFeature::new(
+            "windows-host",
+            Backend,
+            false,
+            Vec::new(),
+            vec!["windows-gdi"],
+            "Win32 window host and message loop with buffered painting, independent of the text engine",
+        ),
+        ZsuiCargoFeature::new(
             "windows-win32",
             Backend,
             false,
             Vec::new(),
-            vec!["windows-rust-text"],
-            "direct Win32 HWND host and message loop with ZSUI-owned Rust text and a buffered GDI fallback",
+            vec!["windows-host", "windows-directwrite"],
+            "standard Windows host with system DirectWrite text",
         ),
         ZsuiCargoFeature::new(
             "windows-directwrite",
@@ -741,7 +765,7 @@ pub fn zsui_feature_manifest() -> Vec<ZsuiCargoFeature> {
             false,
             vec!["windows", "windows-core"],
             vec!["windows-gdi"],
-            "opt-in system DirectWrite shaping and rasterization inside the buffered Win32 GDI surface",
+            "system DirectWrite measurement, shaping and rasterization inside a buffered GDI surface",
         ),
         ZsuiCargoFeature::new(
             "rust-text",
@@ -940,10 +964,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_feature_set_stays_small() {
+    fn default_feature_set_includes_clipboard_without_shell_or_file_transfer() {
         assert_eq!(
             zsui_default_feature_names(),
-            vec!["window", "button", "label"]
+            vec!["window", "button", "label", "clipboard"]
         );
         let defaults: Vec<_> = zsui_feature_manifest()
             .into_iter()
@@ -988,6 +1012,16 @@ mod tests {
     #[test]
     fn text_feature_graph_is_explicit() {
         let manifest = zsui_feature_manifest();
+        let entry = |name: &str| manifest.iter().find(|item| item.name == name).unwrap();
+        assert_eq!(entry("windows-host").enables, ["windows-gdi"]);
+        assert_eq!(
+            entry("windows-win32").enables,
+            ["windows-host", "windows-directwrite"]
+        );
+        assert_eq!(entry("static-icons").enables, ["icon"]);
+        assert!(entry("static-icons").optional_dependency_names.is_empty());
+        assert_eq!(entry("path-icons").optional_dependency_names, ["tiny-skia"]);
+        assert_eq!(entry("custom-icons").enables, ["path-icons"]);
         let windows_rust = manifest
             .iter()
             .find(|feature| feature.name == "windows-rust-text")
@@ -1052,7 +1086,7 @@ mod tests {
 
         assert_eq!(
             text_core.optional_dependency_names,
-            vec!["unicode-segmentation"]
+            vec!["unicode-bidi", "unicode-segmentation", "arboard"]
         );
         assert_eq!(text_core.enables, vec!["widgets-input"]);
         assert_eq!(textbox.enables, vec!["text-input-core"]);

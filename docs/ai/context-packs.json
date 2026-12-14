@@ -231,6 +231,7 @@
         "docs/image-preview.md"
       ],
       "optional": [
+        "src/image_cache.rs",
         "src/view/node.rs",
         "src/view/paint.rs",
         "src/native.rs",
@@ -344,6 +345,7 @@
         "src/rust_text_renderer.rs",
         "src/rust_text_font_files.rs",
         "src/rust_text_allocation_tests.rs",
+        "src/test_allocations.rs",
         "examples/text_geometry_proof.rs",
         "docs/text-rendering.md",
         "src/platform/windows/application.rs",
@@ -367,6 +369,8 @@
         "cargo test --features full --quiet",
         "cargo check --example zsui_proxy_client --no-default-features --features window,button,label,textbox,toggle,list",
         "cargo test --no-default-features --features windows-rust-text --quiet",
+        "cargo test --locked --no-default-features --features windows-host,windows-text-proof,window-chrome,button,label,textbox,native-smoke --lib directwrite_",
+        "cargo test --locked --no-default-features --features windows-host,windows-rust-text,window-chrome,button,label,textbox,native-smoke --lib",
         "cargo test --no-default-features --features rust-text-proof --quiet",
         "cargo check --example text_geometry_proof --no-default-features --features windows-text-proof",
         "cargo run --example native_smoke_run --features full -- windows",
@@ -376,7 +380,7 @@
     },
     {
       "id": "icons",
-      "purpose": "Semantic icons, native platform sources and licensed fallback assets",
+      "purpose": "Semantic icons, static masks, typed paths, SVG compilation and native platform sources",
       "required": [
         "src/icon.rs",
         "src/native_icons.rs",
@@ -393,11 +397,17 @@
         "src/stable_controls.rs",
         "examples/resizable_layout.rs",
         "src/icon_asset.rs",
+        "src/icon_mask.rs",
+        "src/bin/zsui-iconc.rs",
         "docs/appearance-and-runtime.md",
         "examples/appearance_offscreen_proof.rs"
       ],
       "verify": [
         "cargo test --no-default-features --features fluent-icons --quiet",
+        "cargo test --locked --no-default-features --features static-icons --lib icon_asset::",
+        "cargo test --locked --no-default-features --features path-icons --lib icon_asset::",
+        "cargo test --locked --no-default-features --features custom-icons --lib icon_asset::",
+        "cargo check --locked --no-default-features --features custom-icons --bin zsui-iconc",
         "cargo test --features full --quiet"
       ]
     },
@@ -511,6 +521,34 @@
       "verify": [
         "cargo test --features full --quiet",
         "cargo run --example product_adapter_smoke --features full"
+      ]
+    },
+    {
+      "id": "maintenance",
+      "purpose": "Review or resume authorized ZSUI maintenance, including memory, platform coverage, file size and text rendering",
+      "required": [
+        "docs/ai/maintenance.md",
+        "docs/ai/maintenance-queue.md"
+      ],
+      "optional": [
+        "docs/ai/maintenance-stage1.md",
+        "src/component_catalog.rs",
+        "docs/ai/design-capabilities.md",
+        "docs/ai/authoring-acceptance.md",
+        "docs/appearance-and-runtime.md",
+        "docs/native-host-smoke.md",
+        "docs/v0.3-native-proof-ci.md",
+        ".github/workflows/arm64-native-proof.yml",
+        "docs/ui-performance-matrix.md",
+        "docs/memory-stability-plan.md",
+        "docs/memory-ownership.md",
+        ".github/workflows/release.yml",
+        "docs/text-rendering.md"
+      ],
+      "verify": [
+        ".\\scripts\\ai-context.ps1 -Validate",
+        ".\\scripts\\ai-context.ps1 -Pack maintenance -Format Json",
+        "git diff --check"
       ]
     },
     {

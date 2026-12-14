@@ -43,10 +43,10 @@ CPU 各采样 3 秒。除 Tauri 外均为单进程；Tauri 为 1 个应用进程
 
 ### Windows 文字后端 A/B/C
 
-下表保留的是生产/证明代码拆分和按字节 LRU 缓存落地前的候选基线，不作为当前
-提交优化后的结果；必须用同一脚本重新构建、测量后才更新数字。正式应用只启用
-`windows-rust-text`，不得把 `rust-text-proof`/`windows-text-proof` 的代码体积或
-内存计入生产后端。
+下表保留历史候选基线。当前 Windows 应用默认使用 DirectWrite。做单后端对照时，
+关闭默认功能，以 `windows-host` 配合 `windows-directwrite` 或 `windows-rust-text`。
+不要把 `rust-text-proof`、`windows-text-proof` 的代码体积或内存计入生产后端。
+当前构建的实测范围见[Windows 发布体积与资源检查](windows-runtime-footprint.md)。
 
 拆分后的同一 Minimal release 构建已复核为 2,263.5 KiB，比表内旧构建增加
 5.0 KiB；RSS/Private RSS 尚未按完整交替运行方法重测，因此仍保留旧内存行。这个

@@ -2999,8 +2999,8 @@ pub fn validate_ui_binding_values(
     UiValidationReport { diagnostics }
 }
 
-/// Validates ordinary JSON values against both the binding schema and the
-/// document's sensitive-property boundary.
+/// Validates JSON values against the binding schema, document-specific
+/// dimensions and the sensitive-property boundary.
 ///
 /// PasswordBox values are never accepted from JSON, even though the public
 /// binding schema records their logical type as `string`. Applications pass
@@ -3011,7 +3011,33 @@ pub fn validate_ui_document_binding_values(
     values: &BTreeMap<String, Value>,
 ) -> UiValidationReport {
     let mut report = validate_ui_binding_values(bindings, values);
-    for binding in ui_document_sensitive_bindings(document) {
+    if values.is_empty() {
+        return report;
+    }
+    let mut sensitive = BTreeSet::new();
+    visit_document_nodes(&document.root, &mut |node| {
+        collect_secret_property(node, &mut sensitive);
+        if node.component == "textbox" {
+            if let Some(binding) = node.property_bindings.get("corner_radius") {
+                if values
+                    .get(binding)
+                    .and_then(Value::as_f64)
+                    .is_some_and(|v| !valid_corner_radius(v))
+                {
+                    push_diagnostic(
+                        &mut report.diagnostics,
+                        UiDiagnosticCode::InvalidPropertyValue,
+                        format!("$.{binding}"),
+                        format!(
+                            "corner_radius on {:?} must be between 0 and 4096 DP",
+                            node.id.as_str()
+                        ),
+                    );
+                }
+            }
+        }
+    });
+    for binding in sensitive {
         if values.contains_key(&binding) {
             push_diagnostic(
                 &mut report.diagnostics,
@@ -3029,20 +3055,26 @@ pub fn validate_ui_document_binding_values(
 /// Returns the stable binding names whose values must remain outside JSON,
 /// handoff packages, action logs and proof reports.
 pub fn ui_document_sensitive_bindings(document: &UiDocument) -> BTreeSet<String> {
-    fn collect(node: &UiNode, output: &mut BTreeSet<String>) {
-        if node.component == "password_box" {
-            if let Some(binding) = node.property_bindings.get("value") {
-                output.insert(binding.clone());
-            }
-        }
-        for child in &node.children {
-            collect(child, output);
+    let mut output = BTreeSet::new();
+    visit_document_nodes(&document.root, &mut |node| {
+        collect_secret_property(node, &mut output)
+    });
+    output
+}
+
+fn visit_document_nodes(node: &UiNode, visit: &mut impl FnMut(&UiNode)) {
+    visit(node);
+    for child in &node.children {
+        visit_document_nodes(child, visit);
+    }
+}
+
+fn collect_secret_property(node: &UiNode, names: &mut BTreeSet<String>) {
+    if node.component == "password_box" {
+        if let Some(binding) = node.property_bindings.get("value") {
+            names.insert(binding.clone());
         }
     }
-
-    let mut output = BTreeSet::new();
-    collect(&document.root, &mut output);
-    output
 }
 
 /// One deterministic file entry in an AI authoring handoff.
@@ -4823,7 +4855,7 @@ impl<'a> UiDocumentValidator<'a> {
         }
 
         validate_layout(&node.layout, path, diagnostics);
-        validate_theme_tokens(&node.theme_tokens, path, diagnostics);
+        validate_theme_tokens(node, path, diagnostics);
         if let Some(accessibility) = &node.accessibility {
             validate_accessibility(accessibility, path, diagnostics);
         }
@@ -5163,6 +5195,19 @@ impl<'a> UiDocumentValidator<'a> {
         }
 
         if node.component == "button" {
+            if let Some(face) = node.children.first() {
+                validate_button_face(face, &format!("{path}.children[0]"), diagnostics);
+            }
+            if let Some(scale) = node.properties.get("pressed_scale").and_then(Value::as_f64) {
+                if !(0.001..=1.0).contains(&scale) {
+                    push_diagnostic(
+                        diagnostics,
+                        UiDiagnosticCode::InvalidPropertyValue,
+                        format!("{path}.properties.pressed_scale"),
+                        "pressed_scale must be between 0.001 and 1".into(),
+                    );
+                }
+            }
             let static_presentation = (!node.property_bindings.contains_key("presentation")
                 && !node.localization.contains_key("presentation"))
             .then(|| {
@@ -5175,6 +5220,16 @@ impl<'a> UiDocumentValidator<'a> {
                 && !node.localization.contains_key("icon"))
             .then(|| node.properties.get("icon").and_then(Value::as_str))
             .flatten();
+            if !node.children.is_empty()
+                && static_presentation.is_some_and(|p| !matches!(p, "standard" | "primary"))
+            {
+                push_diagnostic(
+                    diagnostics,
+                    UiDiagnosticCode::InvalidPropertyValue,
+                    format!("{path}.properties.presentation"),
+                    "a content slot requires a standard or primary button".into(),
+                );
+            }
             if node
                 .properties
                 .get("label")
@@ -6362,6 +6417,29 @@ impl<'a> UiDocumentValidator<'a> {
                 }
             }
         }
+        if node.component == "textbox" {
+            if node
+                .properties
+                .get("corner_radius")
+                .and_then(Value::as_f64)
+                .is_some_and(|value| !valid_corner_radius(value))
+            {
+                push_diagnostic(
+                    diagnostics,
+                    UiDiagnosticCode::InvalidPropertyValue,
+                    format!("{path}.properties.corner_radius"),
+                    "corner_radius must be between 0 and 4096 DP".into(),
+                );
+            }
+            if node.localization.contains_key("corner_radius") {
+                push_diagnostic(
+                    diagnostics,
+                    UiDiagnosticCode::InvalidLocalization,
+                    format!("{path}.localization.corner_radius"),
+                    "corner_radius is a logical dimension".into(),
+                );
+            }
+        }
 
         if node.component == "progress_ring" {
             let static_number = |name: &str, fallback: f64| {
@@ -7101,6 +7179,11 @@ const ITEMS_REPEATER_ACTIONS: &[ActionSpec] = &[
 ];
 const BUTTON_PROPERTIES: &[PropertySpec] = &[
     PropertySpec {
+        name: "pressed_scale",
+        value_type: UiValueType::Number,
+        required: false,
+    },
+    PropertySpec {
         name: "label",
         value_type: UiValueType::String,
         required: true,
@@ -7208,6 +7291,11 @@ const TOGGLE_ACTIONS: &[ActionSpec] = &[ActionSpec {
     payload_type: UiValueType::Boolean,
 }];
 const TEXTBOX_PROPERTIES: &[PropertySpec] = &[
+    PropertySpec {
+        name: "corner_radius",
+        value_type: UiValueType::Number,
+        required: false,
+    },
     PropertySpec {
         name: "value",
         value_type: UiValueType::String,
@@ -8287,7 +8375,11 @@ fn component_schema(component: &str) -> Option<ComponentSchema> {
         "text" => Some(leaf(TEXT_PROPERTIES, NO_ACTIONS)),
         "badge" => Some(leaf(BADGE_PROPERTIES, NO_ACTIONS)),
         "icon" => Some(leaf(ICON_PROPERTIES, NO_ACTIONS)),
-        "button" => Some(leaf(BUTTON_PROPERTIES, BUTTON_ACTIONS)),
+        "button" => Some(ComponentSchema {
+            properties: BUTTON_PROPERTIES,
+            actions: BUTTON_ACTIONS,
+            children: ChildPolicy::AtMost(1),
+        }),
         "breadcrumb" => Some(leaf(BREADCRUMB_PROPERTIES, BREADCRUMB_ACTIONS)),
         "toggle_button" | "checkbox" | "toggle" => Some(leaf(CHECKED_PROPERTIES, TOGGLE_ACTIONS)),
         "textbox" => Some(leaf(TEXTBOX_PROPERTIES, TEXTBOX_ACTIONS)),
@@ -8351,6 +8443,22 @@ fn ui_node_contains_id(node: &UiNode, id: &str) -> bool {
             .children
             .iter()
             .any(|child| ui_node_contains_id(child, id))
+}
+
+fn validate_button_face(node: &UiNode, path: &str, diagnostics: &mut Vec<UiDiagnostic>) {
+    if !matches!(
+        node.component.as_str(),
+        "stack" | "grid" | "border" | "text" | "icon"
+    ) || node.accessibility.is_some()
+        || !node.action_bindings.is_empty()
+    {
+        push_diagnostic(diagnostics, UiDiagnosticCode::InvalidPropertyValue, path.to_owned(),
+            "button content accepts decorative layout, text and icons; the button owns its semantics and actions".into());
+        return;
+    }
+    for (index, child) in node.children.iter().enumerate() {
+        validate_button_face(child, &format!("{path}.children[{index}]"), diagnostics);
+    }
 }
 
 fn validate_grid_component(node: &UiNode, path: &str, diagnostics: &mut Vec<UiDiagnostic>) {
@@ -8734,21 +8842,60 @@ fn validate_layout(layout: &UiLayout, path: &str, diagnostics: &mut Vec<UiDiagno
     }
 }
 
-fn validate_theme_tokens(
-    tokens: &BTreeMap<String, String>,
-    path: &str,
-    diagnostics: &mut Vec<UiDiagnostic>,
-) {
+pub(crate) fn valid_corner_radius(value: f64) -> bool {
+    (0.0..=4096.0).contains(&value)
+}
+
+pub(crate) fn theme_color_token(token: &str) -> Option<crate::ThemeColorToken> {
+    use crate::ThemeColorToken::*;
+    Some(match token {
+        "surface" => Surface,
+        "surface.raised" => SurfaceRaised,
+        "text.primary" => TextPrimary,
+        "text.secondary" => TextSecondary,
+        "accent" => Accent,
+        "control" => Control,
+        "border" => Border,
+        "accent.text" => AccentText,
+        "success" => Success,
+        "warning" => Warning,
+        "danger" => Danger,
+        _ => return None,
+    })
+}
+
+fn validate_theme_tokens(node: &UiNode, path: &str, diagnostics: &mut Vec<UiDiagnostic>) {
     const SLOTS: &[&str] = &["background", "foreground", "border", "accent"];
-    for (slot, token) in tokens {
+    for (slot, token) in &node.theme_tokens {
+        let owner = match slot.as_str() {
+            "focus_border" => Some("textbox"),
+            "selection_border" => Some("list"),
+            _ => None,
+        };
+        if let Some(owner) = owner {
+            if node.component != owner || theme_color_token(token).is_none() {
+                push_diagnostic(
+                    diagnostics,
+                    UiDiagnosticCode::InvalidThemeToken,
+                    format!("{path}.theme_tokens.{slot}"),
+                    format!("{slot} requires a {owner} and a built-in color token"),
+                );
+            }
+            continue;
+        }
         if !SLOTS.contains(&slot.as_str()) || token.trim().is_empty() {
+            let extra = match node.component.as_str() {
+                "textbox" => ", focus_border",
+                "list" => ", selection_border",
+                _ => "",
+            };
             push_diagnostic(
                 diagnostics,
                 UiDiagnosticCode::InvalidThemeToken,
                 format!("{path}.theme_tokens.{slot}"),
                 format!(
-                    "theme token slot must be one of {} and its semantic token name must not be empty",
-                    SLOTS.join(", ")
+                    "theme token slot must be one of {}{} and its semantic token name must not be empty",
+                    SLOTS.join(", "), extra
                 ),
             );
         }

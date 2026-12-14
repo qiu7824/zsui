@@ -20,7 +20,6 @@ exclude = [
 ]
 
 [dependencies]
-arboard = { version = "3.4", optional = true }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"], optional = true }
 cosmic-text = { version = "0.19.0", default-features = false, features = ["std", "swash", "fontconfig", "shape-run-cache"], optional = true }
 fluent-bundle = { version = "0.16", optional = true }
@@ -39,6 +38,9 @@ unic-langid = { version = "0.9.6", optional = true }
 unicode-bidi = { version = "0.3.18", optional = true }
 unicode-segmentation = { version = "1.13.3", optional = true }
 zeroize = { version = "1.8", features = ["alloc"], optional = true }
+
+[target.'cfg(any(windows, target_os = "macos", all(target_os = "linux", not(target_env = "ohos"))))'.dependencies]
+arboard = { version = "3.4", optional = true, default-features = false }
 
 [target.'cfg(any(target_os = "macos", all(target_os = "linux", not(target_env = "ohos"))))'.dependencies]
 winit = { version = "0.30", optional = true }
@@ -72,7 +74,7 @@ windows-core = { version = "0.62.2", optional = true }
 windows-numerics = { version = "0.3", optional = true }
 
 [features]
-default = ["window", "button", "label"]
+default = ["window", "button", "label", "clipboard"]
 accessibility = ["dep:windows", "dep:windows-core", "gtk4?/v4_10", "objc2-app-kit?/NSAccessibility", "objc2-app-kit?/NSAccessibilityConstants", "objc2-app-kit?/NSAccessibilityElement"]
 window = ["windows-win32", "macos-appkit", "linux-direct"]
 button = ["widgets-base"]
@@ -92,7 +94,7 @@ grid-view = ["widgets-list"]
 widgets-base = []
 widgets-input = []
 widgets-list = []
-text-input-core = ["widgets-input", "dep:unicode-bidi", "dep:unicode-segmentation"]
+text-input-core = ["widgets-input", "dep:unicode-bidi", "dep:unicode-segmentation", "dep:arboard"]
 scroll = []
 list = ["widgets-list", "scroll"]
 virtual-list = ["list", "scroll"]
@@ -106,8 +108,8 @@ window-chrome = ["widgets-base", "native-window-events"]
 native-host = ["widgets-base", "native-window-events"]
 window-surface = ["windows-direct2d"]
 desktop-layer = ["native-window-events"]
-windows-shell = ["native-host", "windows-win32", "windows-sys/Win32_System_DataExchange", "dep:windows", "dep:windows-core", "windows/Win32_UI_Shell", "windows/Win32_UI_Shell_Common", "windows/Win32_UI_WindowsAndMessaging", "windows/Win32_System_Memory", "windows/Win32_System_Com_StructuredStorage", "windows/Win32_System_SystemServices", "windows/Win32_Graphics_Gdi"]
-windows-direct2d = ["windows-win32", "dep:windows", "dep:windows-core", "dep:windows-numerics", "windows/Win32_Graphics_Direct2D", "windows/Win32_Graphics_Direct2D_Common", "windows/Win32_Graphics_Dxgi_Common", "windows/Win32_Graphics_Gdi"]
+windows-shell = ["native-host", "windows-host", "windows-sys/Win32_System_DataExchange", "dep:windows", "dep:windows-core", "windows/Win32_UI_Shell", "windows/Win32_UI_Shell_Common", "windows/Win32_UI_WindowsAndMessaging", "windows/Win32_System_Memory", "windows/Win32_System_Com_StructuredStorage", "windows/Win32_System_SystemServices", "windows/Win32_Graphics_Gdi"]
+windows-direct2d = ["windows-host", "dep:windows", "dep:windows-core", "dep:windows-numerics", "windows/Win32_Graphics_Direct2D", "windows/Win32_Graphics_Direct2D_Common", "windows/Win32_Graphics_Dxgi_Common", "windows/Win32_Graphics_Gdi"]
 password-box = ["text-input-core", "dep:zeroize"]
 tooltip = ["widgets-base"]
 dialog = ["widgets-base"]
@@ -145,14 +147,16 @@ ui-document-runtime = ["ui-document"]
 ui-viewer = ["ui-document-runtime", "window", "button", "accordion", "badge", "split-view", "breadcrumb", "canvas", "image-preview", "video", "icon", "label", "checkbox", "toggle", "toggle-button", "textbox", "password-box", "radio", "slider", "number-box", "combo", "auto-suggest", "command-palette", "tree", "grid-view", "table", "date-picker", "time-picker", "color-picker", "list", "virtual-list", "tabs", "grid", "progress", "progress-ring", "dialog", "toast", "info-bar", "tooltip", "teaching-tip", "flyout", "menu-flyout", "context-menu", "scroll", "shell", "document-shell", "native-smoke"]
 android = []
 mobile = ["android"]
-clipboard = ["dep:arboard"]
+clipboard = ["dep:arboard", "arboard/image-data"]
 clipboard-files = ["clipboard", "windows-shell"]
 image = ["dep:png"]
 icon = ["widgets-base"]
-custom-icons = ["icon", "dep:resvg", "dep:roxmltree", "dep:tiny-skia"]
+static-icons = ["icon"]
+path-icons = ["static-icons", "dep:tiny-skia"]
+custom-icons = ["path-icons", "dep:resvg", "dep:roxmltree"]
 image-preview = ["image", "widgets-base"]
 video = ["widgets-base"]
-native-smoke = ["image", "dep:objc2-core-graphics", "objc2-app-kit?/objc2-core-graphics", "objc2-app-kit?/NSScreen", "objc2-core-graphics/CGEvent", "objc2-core-graphics/CGEventSource", "objc2-core-graphics/CGEventTypes", "objc2-core-graphics/CGRemoteOperation", "windows-sys?/Win32_System_StationsAndDesktops", "windows-sys?/Win32_Security", "windows-sys?/Win32_System_DataExchange"]
+native-smoke = ["image", "dep:objc2-core-graphics", "objc2-app-kit?/objc2-core-graphics", "objc2-app-kit?/NSScreen", "objc2-core-graphics/CGEvent", "objc2-core-graphics/CGEventSource", "objc2-core-graphics/CGEventTypes", "objc2-core-graphics/CGRemoteOperation", "windows-sys?/Win32_System_StationsAndDesktops", "windows-sys?/Win32_Security", "windows-sys?/Win32_System_DataExchange", "windows-sys?/Win32_System_Memory"]
 fluent-icons = []
 notepad-demo = ["window", "button", "label", "textbox", "tabs", "dialog", "clipboard", "document-shell"]
 notepad-demo-gtk = ["linux-gtk", "button", "label", "textbox", "tabs", "dialog", "clipboard", "document-shell"]
@@ -161,7 +165,8 @@ calculator-demo = ["window", "calculator", "native-smoke"]
 component-gallery-demo = ["window", "all-widgets", "native-smoke", "style", "dark-mode"]
 desktop-winit = ["dep:winit"]
 windows-gdi = ["dep:windows-sys", "image"]
-windows-win32 = ["windows-rust-text"]
+windows-host = ["windows-gdi"]
+windows-win32 = ["windows-host", "windows-directwrite"]
 windows-directwrite = ["windows-gdi", "dep:windows", "dep:windows-core", "windows/Win32_Graphics_DirectWrite", "windows/Win32_Graphics_Gdi"]
 rust-text = ["dep:cosmic-text", "dep:skrifa", "dep:swash", "dep:ttf-parser", "dep:unicode-segmentation"]
 rust-text-proof = ["rust-text"]
@@ -227,6 +232,16 @@ required-features = ["windows-shell", "window-chrome", "label", "dark-mode", "ho
 [[example]]
 name = "appearance_styles"
 required-features = ["window", "button", "label", "textbox", "tabs", "toggle", "icon"]
+
+[[example]]
+name = "save_card"
+test = true
+required-features = ["window", "ui-document-runtime", "button", "label", "icon", "accessibility"]
+
+[[example]]
+name = "entry_notes"
+test = true
+required-features = ["window", "ui-document-runtime", "button", "label", "icon", "textbox", "list", "accessibility"]
 
 [[example]]
 name = "appearance_offscreen_proof"
@@ -383,6 +398,11 @@ required-features = ["button", "label"]
 name = "localization"
 path = "examples/localization.rs"
 required-features = ["localization"]
+
+[[bin]]
+name = "zsui-iconc"
+path = "src/bin/zsui-iconc.rs"
+required-features = ["custom-icons"]
 
 [[bin]]
 name = "zsui-uic"

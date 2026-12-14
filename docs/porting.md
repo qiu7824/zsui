@@ -39,7 +39,7 @@ surface and input traces, so local contract JSON is not enough for a
 device-smoke pass.
 Backend crates or modules should stay behind Cargo features. The current
 feature graph is mirrored by `zsui_feature_manifest()`: `desktop-winit`,
-`windows-gdi`, `windows-win32`, `windows-directwrite`, `rust-text`,
+`windows-gdi`, `windows-host`, `windows-win32`, `windows-directwrite`, `rust-text`,
 `rust-text-proof`, `windows-rust-text`, `windows-text-proof`, `macos-appkit`,
 `linux-direct`, `linux-direct-lite`, `linux-gtk` and
 `android` are platform/backend gates, while `clipboard` and
@@ -47,19 +47,19 @@ feature graph is mirrored by `zsui_feature_manifest()`: `desktop-winit`,
 keep the one-line desktop entry working and rely
 on target-specific dependencies to compile only the active platform backend.
 
-`windows-directwrite` is an opt-in Windows text backend: it uses the operating
+`windows-win32` pairs `windows-host` with `windows-directwrite`. It uses the operating
 system DirectWrite implementation for layout, fallback and glyph rasterization,
 then composites the result into ZSUI's existing buffered Win32 surface. It does
 not enable Direct2D, a second application runtime or a WebView.
 
-`rust-text` is the production platform-neutral ZSUI text engine;
-`windows-win32` selects it through `windows-rust-text` for Win32 measurement and
-drawing without changing application UI code. `rust-text-proof` adds development-only geometry,
+`rust-text` is the optional portable text engine. Enable `windows-rust-text`
+to prioritize it for Win32 measurement and drawing. To omit DirectWrite,
+disable defaults and pair it with `windows-host`. `rust-text-proof` adds development-only geometry,
 serialization and difference output; `windows-text-proof` keeps DirectWrite
 available as its reference oracle and generates the multi-font JSON, SVG and
 PNG evidence defined in `docs/text-rendering.md`. Neither proof feature is an
 application capability. Geometry and fallback deviations found by that matrix
-remain release gaps even though DirectWrite is not part of the production path.
+remain tracked for the Rust backend.
 Production adapters consume the engine's exact retained glyph placement and
 unique visual-line indices. Quantized raster-cache coordinates are private to
 pixel generation and must not drive measurement, hit testing or caret geometry.

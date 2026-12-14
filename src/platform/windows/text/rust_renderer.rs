@@ -72,7 +72,7 @@ impl fmt::Debug for WindowsRustTextState {
 }
 
 impl WindowsRustTextState {
-    #[cfg(any(feature = "windows-win32", test))]
+    #[cfg(any(feature = "windows-host", test))]
     pub(crate) fn release_idle_memory(&mut self) {
         self.bitmap = None;
         self.engine = None;

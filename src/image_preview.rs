@@ -259,33 +259,36 @@ pub(crate) fn decode_png_frame(
     let info = reader
         .next_frame(&mut decoded)
         .map_err(|error| ZsuiError::invalid_spec("image_preview.png", error.to_string()))?;
-    let bytes = &decoded[..info.buffer_size()];
-    let mut rgba = Vec::with_capacity(decoded_bytes);
-    match info.color_type {
-        png::ColorType::Rgba => rgba.extend_from_slice(bytes),
-        png::ColorType::Rgb => {
-            for pixel in bytes.chunks_exact(3) {
-                rgba.extend_from_slice(&[pixel[0], pixel[1], pixel[2], 255]);
-            }
-        }
-        png::ColorType::Grayscale => {
-            for value in bytes {
-                rgba.extend_from_slice(&[*value, *value, *value, 255]);
-            }
-        }
-        png::ColorType::GrayscaleAlpha => {
-            for pixel in bytes.chunks_exact(2) {
-                rgba.extend_from_slice(&[pixel[0], pixel[0], pixel[0], pixel[1]]);
-            }
-        }
+    decoded.truncate(info.buffer_size());
+    let channels = match info.color_type {
+        png::ColorType::Rgba => 4,
+        png::ColorType::Rgb => 3,
+        png::ColorType::GrayscaleAlpha => 2,
+        png::ColorType::Grayscale => 1,
         png::ColorType::Indexed => {
             return Err(ZsuiError::invalid_spec(
                 "image_preview.png",
                 "indexed PNG data was not expanded by the decoder",
-            ));
+            ))
+        }
+    };
+    if channels < 4 {
+        // Expand back to front in the decoder buffer so unread source pixels
+        // survive. The header check above already bounds the RGBA allocation.
+        let pixels = decoded.len() / channels;
+        decoded.resize(pixels * 4, 0);
+        for i in (0..pixels).rev() {
+            let src = i * channels;
+            let first = decoded[src];
+            let pixel = match channels {
+                1 => [first, first, first, 255],
+                2 => [first, first, first, decoded[src + 1]],
+                _ => [first, decoded[src + 1], decoded[src + 2], 255],
+            };
+            decoded[i * 4..i * 4 + 4].copy_from_slice(&pixel);
         }
     }
-    ZsImageFrame::from_rgba8(frame_id, info.width, info.height, rgba)
+    ZsImageFrame::from_rgba8(frame_id, info.width, info.height, decoded)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -393,6 +396,47 @@ mod tests {
             writer.write_image_data(rgba).unwrap();
         }
         Arc::from(bytes)
+    }
+
+    #[test]
+    fn png_channel_expansion_and_premultiplication_preserve_all_pixels() {
+        for (kind, input, expected) in [
+            (
+                png::ColorType::Grayscale,
+                vec![32, 200],
+                [32, 32, 32, 255, 200, 200, 200, 255],
+            ),
+            (
+                png::ColorType::GrayscaleAlpha,
+                vec![32, 128, 200, 0],
+                [16, 16, 16, 128, 0, 0, 0, 0],
+            ),
+            (
+                png::ColorType::Rgb,
+                vec![255, 0, 7, 10, 20, 30],
+                [7, 0, 255, 255, 30, 20, 10, 255],
+            ),
+            (
+                png::ColorType::Rgba,
+                vec![255, 0, 7, 128, 10, 20, 30, 255],
+                [4, 0, 128, 128, 30, 20, 10, 255],
+            ),
+        ] {
+            let mut bytes = Vec::new();
+            {
+                let mut encoder = png::Encoder::new(&mut bytes, 2, 1);
+                encoder.set_color(kind);
+                encoder.set_depth(png::BitDepth::Eight);
+                encoder
+                    .write_header()
+                    .unwrap()
+                    .write_image_data(&input)
+                    .unwrap();
+            }
+            assert!(decode_png_frame(ZsImageFrameId(11), &bytes, 7).is_err());
+            let frame = decode_png_frame(ZsImageFrameId(11), &bytes, 8).unwrap();
+            assert_eq!(frame.premultiplied_bgra8(), expected, "{kind:?}");
+        }
     }
 
     #[test]

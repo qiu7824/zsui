@@ -127,8 +127,14 @@ locked feature matrix and all desktop target checks for the same commit.
 The local Windows command for that shared view-input route is:
 
 ```powershell
-cargo run --example native_smoke_run -- windows --view
+cargo run --locked --features full --example native_smoke_run -- windows --view
 ```
+
+The typed fixture targets controls by widget ID after layout. It requires
+one pointer and one keyboard Save activation. Enabled text, list and checkbox
+features additionally require a completed text drag and edit, two list
+selections and one toggle. A missed click or key fails the run. A simple
+click that briefly captures an editor does not count as a drag.
 
 The dedicated typed scroll smoke path is:
 

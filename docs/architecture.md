@@ -310,13 +310,13 @@ Text nodes carry `SemanticTextStyle` rather than raw widget-local sizes. The
 shared semantic type ramp exposes caption 12/16, body 14/20, body-large 18/24,
 subtitle 20/28, compact `WindowTitle` 24/32, title 28/36, title-large 40/52
 and display 68/92 roles. Heading roles default to semibold 600. The Win32 host
-selects the ZSUI-owned HarfRust/Swash path and resolves caption, body and heading
+selects DirectWrite by default and resolves caption, body and heading
 roles through the installed Segoe UI Variable Small, Text and Display optical
 families. Font fallback selects the appropriate CJK and complex-script face per
 glyph instead of assigning one locale message font to the whole run; classic
-Segoe UI is the older-system fallback. GDI remains the bounded fallback for
-unsupported ellipsis behavior. Text uses subpixel rasterization while semantic
-icon-font glyphs use grayscale coverage to avoid color fringes.
+Segoe UI is the older-system fallback. DirectWrite handles ellipses and
+provides the native hit positions used for plain editors. GDI remains available
+if the configured text renderer cannot perform a draw.
 AppKit keeps the system `NSFont` family and GTK4 keeps its configured Pango
 system family.
 
@@ -353,7 +353,8 @@ invalidated. An update that fits in one band of the UI thread's top-down DIB
 `BitBlt`; larger updates use a uxtheme buffered paint the size of the update.
 The band is released after one second without painting, so scratch memory
 follows the size of recent small updates rather than window area or window
-count. Rust text composites directly into the band or buffered-paint pixels.
+count. DirectWrite composites through a bounded scratch tile. The optional
+Rust renderer can write directly into the band or buffered-paint pixels.
 It can now also attach a product-neutral
 `NativeDrawPlan` to an `HWND`, so the GDI sink paints real framework draw
 commands instead of only a background fill. The GDI path
@@ -381,7 +382,8 @@ Target proof still requires the platform smoke artifacts in
 ## Feature-Gated Build
 
 ZSUI should stay usable as a small dependency. The default Cargo feature set is
-`window`, `button` and `label`; heavier services and backends are optional.
+`window`, `button`, `label` and `clipboard`. File clipboard transfers, advanced
+controls and additional backends remain opt-in.
 `src/feature_manifest.rs` mirrors the `Cargo.toml` feature graph for tools and
 AI agents through `zsui_feature_manifest()`.
 
@@ -397,17 +399,20 @@ zsui = { version = "0.1", default-features = false, features = [
 ] }
 ```
 
-Optional dependencies must stay behind explicit feature gates: `clipboard`
-enables `arboard`, `image` enables `png`, `calculator` enables `rust_decimal`,
+Desktop text editing includes a plain-text clipboard path through
+`text-input-core`. Win32 and Linux Direct use `arboard` without its image
+feature for editor-only builds. AppKit and GTK use their host clipboard.
+The default `clipboard` feature adds the general service and image support.
+Other dependencies follow their feature gates. `image` enables `png`,
+`calculator` enables `rust_decimal`,
 `desktop-winit` enables `winit`, `windows-gdi` enables `windows-sys`,
-`windows-win32` selects `windows-rust-text`, which connects the platform-neutral
-ZSUI-owned HarfRust/Swash engine to the buffered Win32 DIB. `windows-gdi`
-retains the fallback paint foundation, while `windows-directwrite` remains an
-explicit comparison backend and proof oracle. `rust-text-proof` adds
+`windows-host` owns the window and message loop. `windows-win32` pairs that
+host with `windows-directwrite`. Applications may select `windows-rust-text`
+explicitly to use HarfRust and Swash. `rust-text-proof` adds
 development-only geometry/serialization/difference code.
 `windows-text-proof` builds the multi-font DirectWrite JSON/SVG/PNG oracle in
 `docs/text-rendering.md`; neither proof feature belongs in application builds.
-The production text layout retains exact shaped geometry with unique visual-line
+The optional Rust text layout retains exact shaped geometry with unique visual-line
 indices; private subpixel raster-cache bins may be quantized independently and
 must not leak back into measure, hit testing, caret or selection geometry.
 Its Windows policy reads GPOS values from the resolved OpenType face, retains

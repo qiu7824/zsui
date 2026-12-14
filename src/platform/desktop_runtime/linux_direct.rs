@@ -26,8 +26,7 @@ impl DesktopRuntimeBackend for Backend {
         }
         crate::linux_direct::run_linux_direct_native_window_event_loop(
             &request.windows,
-            &request.draw_plans,
-            &request.view_runtimes,
+            super::DesktopLaunchViews::new(request.draw_plans, request.view_runtimes),
             None,
             None,
             &[],
@@ -43,10 +42,10 @@ impl DesktopRuntimeBackend for Backend {
         if request.windows.is_empty() {
             return Ok(NativeWindowSmokeRunReport::empty(request.options));
         }
+        let (request, views) = request.into_native_launch();
         let run = crate::linux_direct::run_linux_direct_native_window_event_loop(
             &request.windows,
-            &request.draw_plans,
-            std::slice::from_ref(&request.view_runtime),
+            views,
             Some(request.options.auto_close_after_ms),
             request
                 .options
@@ -121,6 +120,11 @@ impl DesktopRuntimeBackend for Backend {
         sample_point: &'static str,
     ) -> Option<crate::NativeProofProcessMemoryEvidence> {
         super::process_memory::capture_linux(sample_point)
+    }
+
+    #[cfg(feature = "text-input-core")]
+    fn editor_clipboard() -> impl crate::ClipboardService {
+        crate::native_clipboard::editor::TextClipboard
     }
 
     #[cfg(feature = "clipboard")]

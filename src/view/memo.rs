@@ -37,18 +37,45 @@ impl LayoutWork {
 
 #[derive(Clone)]
 struct MemoView<Msg> {
-    revision: u64,
-    build: Arc<dyn Fn() -> ViewNode<Msg> + Send + Sync>,
+    recipe: Arc<dyn MemoRecipe<Msg>>,
     materialized: bool,
     layout: Option<MemoLayout>,
+    intrinsic: MemoIntrinsic,
+    inherited: Option<Arc<crate::Appearance>>,
     restore: Option<Box<ViewNode<Msg>>>,
 }
 impl<Msg> fmt::Debug for MemoView<Msg> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("MemoView")
-            .field("revision", &self.revision)
             .field("materialized", &self.materialized)
             .finish()
+    }
+}
+
+trait MemoRecipe<Msg>: Send + Sync {
+    fn dependencies(&self) -> &dyn std::any::Any;
+    fn matches(&self, previous: &dyn std::any::Any) -> bool;
+    fn build(&self) -> ViewNode<Msg>;
+}
+
+struct DependentView<D, F> {
+    dependencies: D,
+    build: F,
+}
+
+impl<Msg, D, F> MemoRecipe<Msg> for DependentView<D, F>
+where
+    D: Eq + Send + Sync + 'static,
+    F: Fn(&D) -> ViewNode<Msg> + Send + Sync,
+{
+    fn dependencies(&self) -> &dyn std::any::Any {
+        &self.dependencies
+    }
+    fn matches(&self, previous: &dyn std::any::Any) -> bool {
+        previous.downcast_ref::<D>() == Some(&self.dependencies)
+    }
+    fn build(&self) -> ViewNode<Msg> {
+        (self.build)(&self.dependencies)
     }
 }
 #[derive(Debug, Clone)]
@@ -64,6 +91,94 @@ struct MemoLayout {
     output: LayoutOutput,
 }
 
+/// Intrinsic queries can precede layout (for example while distributing a
+/// row). Cache them too, so an unchanged subtree does not remeasure its leaves.
+#[derive(Default)]
+struct MemoIntrinsic(Mutex<Option<IntrinsicMeasurements>>);
+
+impl Clone for MemoIntrinsic {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+struct IntrinsicMeasurements {
+    dpi: Dpi,
+    typography: f32,
+    text: ViewTextMeasurements,
+    style: ViewStyle,
+    limits: [Option<Dp>; 2],
+    appearance: Option<Arc<crate::Appearance>>,
+    values: Vec<(IntrinsicQuery, i32)>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IntrinsicQuery {
+    Width(WidthMeasurement),
+    Height(i32, HeightMeasurement),
+}
+
+impl<Msg> ViewNode<Msg> {
+    fn measure_memo(
+        &self,
+        query: IntrinsicQuery,
+        dpi: Dpi,
+        typography: f32,
+        text: &ViewTextMeasurements,
+        measure: impl FnOnce() -> i32,
+    ) -> i32 {
+        let Some(memo) = &self.memo else {
+            return measure();
+        };
+        let limits = [self.metadata().max_width, self.metadata().max_height];
+        let valid = |c: &IntrinsicMeasurements| {
+            c.dpi == dpi
+                && c.typography == typography
+                && Arc::ptr_eq(&c.text.entries, &text.entries)
+                && c.style == self.style
+                && c.limits == limits
+                && c.appearance.as_ref() == self.effective_appearance()
+        };
+        if let Some(value) = memo
+            .intrinsic
+            .0
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|c| valid(c))
+            .and_then(|c| {
+                c.values
+                    .iter()
+                    .find(|(key, _)| *key == query)
+                    .map(|(_, v)| *v)
+            })
+        {
+            return value;
+        }
+        // Leaf measurement may call application drawing code. Never hold
+        // the cache lock across it or across a nested layout query.
+        let result = measure();
+        let mut slot = memo.intrinsic.0.lock().unwrap();
+        if !slot.as_ref().is_some_and(valid) {
+            *slot = Some(IntrinsicMeasurements {
+                dpi,
+                typography,
+                text: text.clone(),
+                style: self.style.clone(),
+                limits,
+                appearance: self.effective_appearance().cloned(),
+                values: Vec::new(),
+            });
+        }
+        let cache = slot.as_mut().unwrap();
+        if cache.values.len() == 8 {
+            cache.values.remove(0);
+        }
+        cache.values.push((query, result));
+        result
+    }
+}
+
 /// Lazily constructs a stable subtree only when its revision changes.
 ///
 /// Every state dependency and captured callback dependency must participate in
@@ -74,12 +189,29 @@ pub fn memoized<Msg>(
     revision: u64,
     build: impl Fn() -> ViewNode<Msg> + Send + Sync + 'static,
 ) -> ViewNode<Msg> {
+    #[derive(PartialEq, Eq)]
+    struct Revision(u64);
+    memoized_by(id, Revision(revision), move |_| build())
+}
+
+/// Retains a subtree while its explicit data dependencies compare equal.
+/// Use an owned value or tuple containing every input to layout, paint and handlers.
+/// Parent constraints, font measurements and explicit invalidations still apply.
+pub fn memoized_by<Msg, D: Eq + Send + Sync + 'static>(
+    id: WidgetId,
+    dependencies: D,
+    build: impl Fn(&D) -> ViewNode<Msg> + Send + Sync + 'static,
+) -> ViewNode<Msg> {
     let mut node = column([]).id(id);
     node.memo = Some(Box::new(MemoView {
-        revision,
-        build: Arc::new(build),
+        recipe: Arc::new(DependentView {
+            dependencies,
+            build,
+        }),
         materialized: false,
         layout: None,
+        intrinsic: MemoIntrinsic::default(),
+        inherited: None,
         restore: None,
     }));
     node
@@ -113,7 +245,7 @@ impl<Msg: Clone> ViewNode<Msg> {
                 let reuse = old.as_ref().is_some_and(|old| {
                     old.memo
                         .as_ref()
-                        .is_some_and(|old| old.revision == memo.revision)
+                        .is_some_and(|old| memo.recipe.matches(old.recipe.dependencies()))
                         && (invalidated.is_empty() || !old.contains_invalidated(invalidated))
                 });
                 if reuse {
@@ -129,7 +261,16 @@ impl<Msg: Clone> ViewNode<Msg> {
                         self.resolved_scroll_content_height = old.resolved_scroll_content_height;
                     }
                     self.children = std::mem::take(&mut old.children);
-                    memo.layout = old.memo.as_mut().and_then(|old| old.layout.take());
+                    #[cfg(feature = "list")]
+                    if self.list_item_horizontal_inset != old.list_item_horizontal_inset {
+                        let old_memo = old.memo.as_mut().unwrap();
+                        old_memo.layout = None;
+                        old_memo.intrinsic = MemoIntrinsic::default();
+                    }
+                    let old = old.memo.as_mut().unwrap();
+                    memo.layout = old.layout.take();
+                    memo.intrinsic = std::mem::take(&mut old.intrinsic);
+                    memo.inherited = old.inherited.take();
                     stats.reused_subtrees += 1;
                     memo.materialized = true;
                     return;
@@ -139,7 +280,7 @@ impl<Msg: Clone> ViewNode<Msg> {
                             child.collect_memos(previous);
                         }
                     }
-                    self.children = vec![(memo.build)()];
+                    self.children = vec![memo.recipe.build()];
                     memo.restore = old.map(Box::new);
                     stats.rebuilt_nodes += 1;
                 }
@@ -185,6 +326,15 @@ impl<Msg: Clone> ViewNode<Msg> {
                 .any(|child| child.subtree_targets_event(event))
     }
     fn invalidate_memo_for_event(&mut self, event: &ViewEvent) {
+        if self.memo.is_none() {
+            return;
+        }
+        #[cfg(feature = "button")]
+        if let ViewEvent::Click { widget } = event {
+            if self.is_stateless_button_path(*widget) {
+                return;
+            }
+        }
         #[allow(unused_variables)]
         let global = false;
         #[cfg(any(
@@ -198,8 +348,29 @@ impl<Msg: Clone> ViewNode<Msg> {
             feature = "breadcrumb"
         ))]
         let global = matches!(event, ViewEvent::DismissPopupOverlays { .. });
-        if self.memo.is_some() && (global || self.subtree_targets_event(event)) {
-            self.memo.as_mut().unwrap().layout = None;
+        if global || self.subtree_targets_event(event) {
+            let memo = self.memo.as_mut().unwrap();
+            memo.layout = None;
+            memo.intrinsic = MemoIntrinsic::default();
+        }
+    }
+
+    /// Clicking a plain button emits its message without mutating layout.
+    /// Collection and popup ancestors can change local state on the same event.
+    #[cfg(feature = "button")]
+    fn is_stateless_button_path(&self, target: WidgetId) -> bool {
+        match self.kind {
+            ViewNodeKind::Button { .. } => self.id == Some(target),
+            ViewNodeKind::Stack { .. } => self
+                .children
+                .iter()
+                .any(|c| c.is_stateless_button_path(target)),
+            #[cfg(feature = "grid")]
+            ViewNodeKind::Grid { .. } => self
+                .children
+                .iter()
+                .any(|c| c.is_stateless_button_path(target)),
+            _ => false,
         }
     }
     fn contains_invalidated(&self, ids: &BTreeSet<WidgetId>) -> bool {

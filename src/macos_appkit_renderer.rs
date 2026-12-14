@@ -538,6 +538,17 @@ define_class!(
 
         #[unsafe(method(drawRect:))]
         fn draw_rect(&self, _dirty_rect: NSRect) {
+            let frame = self.ivars().runtime.borrow_mut().refresh_invalidated_frame();
+            if let Some(report) = frame {
+                if let Some(plan) = report.redraw_plan {
+                    *self.ivars().plan.borrow_mut() = plan;
+                }
+                if let Some(context) = self.inputContext() {
+                    context.invalidateCharacterCoordinates();
+                }
+                self.sync_marked_text();
+                self.schedule_runtime_tick();
+            }
             let bounds = self.bounds();
             let resize = self.ivars().runtime.borrow_mut().set_surface(
                 Rect {
@@ -571,6 +582,10 @@ define_class!(
             appkit_color(palette.surface).set();
             NSBezierPath::bezierPathWithRect(bounds).fill();
             let mut sink = MacosAppKitDrawSink::new(palette, plan.typography_scale());
+            #[cfg(feature = "static-icons")]
+            if let Some(window) = self.window() {
+                sink.backing_scale = window.backingScaleFactor();
+            }
             sink.draw_plan(&plan);
         }
 
@@ -1402,8 +1417,17 @@ impl ZsuiAppKitMenuAccessibilityElement {
 
 impl ZsuiAppKitDrawView {
     fn refresh_external_invalidation(&self) {
-        let report = self.ivars().runtime.borrow_mut().refresh_invalidated_view();
-        self.apply_input_report(report);
+        let command = self
+            .ivars()
+            .runtime
+            .borrow_mut()
+            .dispatch_invalidation_command();
+        if let Some(report) = command {
+            self.apply_input_report(report);
+        }
+        if self.ivars().runtime.borrow().frame_rebuild_pending() {
+            self.setNeedsDisplay(true);
+        }
     }
 
     fn dispatch_appkit_ime_preedit(
@@ -1616,14 +1640,17 @@ impl ZsuiAppKitDrawView {
     }
 
     fn dispatch_pointer_move_event(&self, event: &NSEvent) {
-        let report = self
+        let (report, request_frame) = self
             .ivars()
             .runtime
             .borrow_mut()
-            .dispatch_pointer_move_with_modifiers(
+            .dispatch_frame_pointer_move(
                 self.pointer_point(event),
                 appkit_pointer_modifiers(event),
             );
+        if request_frame {
+            self.setNeedsDisplay(true);
+        }
         self.apply_input_report(report);
         #[cfg(feature = "resize")]
         {
@@ -1773,6 +1800,12 @@ impl ZsuiAppKitDrawView {
         if report.quit_requested {
             objc2_app_kit::NSApplication::sharedApplication(self.mtm()).stop(None);
         }
+        self.sync_marked_text();
+        self.schedule_runtime_tick();
+        report
+    }
+
+    fn sync_marked_text(&self) {
         let should_discard_marked_text = !self.ivars().runtime.borrow().has_focused_text_input()
             && !self.ivars().marked_text.borrow().is_empty();
         if should_discard_marked_text {
@@ -1782,8 +1815,6 @@ impl ZsuiAppKitDrawView {
                 context.discardMarkedText();
             }
         }
-        self.schedule_runtime_tick();
-        report
     }
 
     fn schedule_runtime_tick(&self) {
@@ -2513,11 +2544,17 @@ pub(crate) fn install_macos_appkit_draw_plan(
     plan: NativeDrawPlan,
     #[allow(unused_mut)] mut runtime: crate::native::NativeViewInputRuntime,
 ) -> MacosAppKitDrawViewHost {
-    #[cfg(feature = "text-input-core")]
-    runtime.set_text_shaping_backend(macos_appkit_text_shaping_backend());
     let mut plan = plan;
     if let Some(updated) = runtime.set_typography_scale(appkit_ui_font_scale()) {
         plan = updated;
+    }
+    #[cfg(any(
+        feature = "widgets-base",
+        feature = "widgets-input",
+        feature = "widgets-list"
+    ))]
+    if runtime.set_text_shaping_backend(macos_appkit_text_shaping_backend()) {
+        plan = runtime.current_composed_draw_plan().unwrap_or(plan);
     }
     let mtm = window.mtm();
     let frame = window
@@ -2587,20 +2624,18 @@ impl TextLayout for MacosAppKitTextLayout {
     }
 }
 
-#[cfg(feature = "text-input-core")]
 fn macos_appkit_text_shaping_backend() -> crate::native_input_visuals::NativeTextShapingBackend {
     crate::native_input_visuals::NativeTextShapingBackend::platform(MacosAppKitTextShaper {
         scale: std::sync::Mutex::new(1.0),
     })
 }
 
-#[cfg(feature = "text-input-core")]
 struct MacosAppKitTextShaper {
     scale: std::sync::Mutex<f32>,
 }
 
-#[cfg(feature = "text-input-core")]
 impl crate::native_input_visuals::NativeTextShaper for MacosAppKitTextShaper {
+    #[cfg(feature = "text-input-core")]
     fn shape_line_with_font(
         &self,
         text: &str,
@@ -2663,6 +2698,7 @@ impl crate::native_input_visuals::NativeTextShaper for MacosAppKitTextShaper {
         Some(MacosAppKitTextLayout.measure(text, &style, max_width))
     }
 
+    #[cfg(feature = "text-input-core")]
     fn shape_line(&self, text: &str) -> Option<crate::native_input_visuals::NativeShapedTextLine> {
         shape_macos_appkit_text_line_at_scale(text, self.typography_scale())
     }
@@ -2824,6 +2860,8 @@ unsafe extern "C" {
 }
 
 struct MacosAppKitDrawSink {
+    #[cfg(feature = "static-icons")]
+    backing_scale: f64,
     palette: NativeDrawPalette,
     style_resolver: NativeDrawTextStyleResolver,
     text_layout: MacosAppKitTextLayout,
@@ -2833,6 +2871,8 @@ struct MacosAppKitDrawSink {
 impl MacosAppKitDrawSink {
     fn new(palette: NativeDrawPalette, typography_scale: f32) -> Self {
         Self {
+            #[cfg(feature = "static-icons")]
+            backing_scale: 1.0,
             palette,
             style_resolver: NativeDrawTextStyleResolver::from_profile(
                 appkit_native_typography_profile(typography_scale),
@@ -3115,66 +3155,28 @@ impl NativeDrawCommandSink for MacosAppKitDrawSink {
                 appkit_color(self.palette.resolve_source_fill(*fill)).setFill();
                 path.fill();
             }
-            NativeDrawCommand::RoundRect {
-                rect,
-                fill,
-                stroke,
-                radius,
-            } => {
-                let radius = f64::from((*radius).max(0));
-                let path = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
-                    appkit_rect(*rect),
-                    radius,
-                    radius,
-                );
-                appkit_color(self.palette.resolve_source_fill(*fill)).setFill();
-                path.fill();
-                if let Some(stroke) = stroke {
-                    appkit_color(self.palette.resolve_source_fill(*stroke)).setStroke();
-                    path.setLineWidth(1.0);
-                    path.stroke();
-                }
-            }
-            NativeDrawCommand::StyledRoundRect {
-                rect,
-                fill,
-                stroke,
-                radius,
-                width,
-            } => {
-                let inset = (*width).max(1) / 2;
-                let rect = &Rect {
-                    x: rect.x + inset,
-                    y: rect.y + inset,
-                    width: rect.width.saturating_sub(inset * 2),
-                    height: rect.height.saturating_sub(inset * 2),
+            NativeDrawCommand::RoundRect { .. }
+            | NativeDrawCommand::StyledRoundRect { .. }
+            | NativeDrawCommand::RoundFill { .. } => {
+                let Some(paint) = command.rounded_rect_paint() else {
+                    return;
                 };
-                let radius = &radius.saturating_sub(inset);
-                let stroke = &Some(*stroke);
-
-                let radius = f64::from((*radius).max(0));
-                let path = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
-                    appkit_rect(*rect),
-                    radius,
-                    radius,
+                let bounds = NSRect::new(
+                    NSPoint::new(paint.x, paint.y),
+                    NSSize::new(paint.width, paint.height),
                 );
-                appkit_color(self.palette.resolve_source_fill(*fill)).setFill();
+                let path = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+                    bounds,
+                    paint.radius,
+                    paint.radius,
+                );
+                appkit_color(self.palette.resolve_source_fill(paint.fill)).setFill();
                 path.fill();
-                if let Some(stroke) = stroke {
-                    appkit_color(self.palette.resolve_source_fill(*stroke)).setStroke();
-                    path.setLineWidth(f64::from((*width).max(1)));
+                if let Some((stroke, width)) = paint.stroke {
+                    appkit_color(self.palette.resolve_source_fill(stroke)).setStroke();
+                    path.setLineWidth(f64::from(width));
                     path.stroke();
                 }
-            }
-            NativeDrawCommand::RoundFill { rect, fill, radius } => {
-                let radius = f64::from((*radius).max(0));
-                let path = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
-                    appkit_rect(*rect),
-                    radius,
-                    radius,
-                );
-                appkit_color(self.palette.resolve_source_fill(*fill)).setFill();
-                path.fill();
             }
             NativeDrawCommand::Text(command) => self.draw_text(command),
             #[cfg(feature = "password-box")]
@@ -3185,11 +3187,12 @@ impl NativeDrawCommandSink for MacosAppKitDrawSink {
                         .with_font_override(command.font.clone()),
                 );
             }
-            #[cfg(feature = "custom-icons")]
+            #[cfg(feature = "static-icons")]
             NativeDrawCommand::VectorIcon(command) => {
-                match command.image(
+                match command.image_at_scale(
                     self.palette.resolve(command.color),
                     self.palette.high_contrast,
+                    self.backing_scale,
                 ) {
                     Ok(image) => self.draw_image(&image),
                     Err(error) => {

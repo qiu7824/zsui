@@ -159,10 +159,10 @@ pub(crate) fn record_native_display_scale(backend: &str, event: &str, scale: f64
 ///
 /// Applications can mutate app-owned shared state on a worker thread and then
 /// call [`UiInvalidationHandle::request_rebuild`]. The selected native host
-/// wakes its event loop, rebuilds the stateful View once on the UI thread and
-/// schedules a repaint. Repeated requests are coalesced until the UI thread
-/// consumes them, so an idle application does not need a polling widget or a
-/// continuously running timer. Each handle belongs to one stateful window.
+/// wakes its event loop and rebuilds the stateful View at its next native draw
+/// callback. Requests up to the start of that rebuild share one frame. A new
+/// request during the rebuild schedules the next frame. No idle polling or
+/// application timer is required. Each handle belongs to one stateful window.
 #[derive(Clone, Default)]
 pub struct UiInvalidationHandle {
     inner: std::sync::Arc<UiInvalidationState>,
@@ -226,7 +226,7 @@ impl UiInvalidationHandle {
                 ));
             }
         }
-        {
+        let first_command = {
             let mut commands = self
                 .inner
                 .commands
@@ -244,11 +244,15 @@ impl UiInvalidationHandle {
                     "the window command queue is full",
                 ));
             }
+            let first = commands.is_empty();
             commands.push_back(command);
+            first
+        };
+        // A hidden window may retain a pending repaint indefinitely. The
+        // command queue has an independent wake so restore is still delivered.
+        if first_command {
+            self.wake();
         }
-        // Commands have an independent wake: a hidden window may retain a
-        // pending repaint indefinitely, but restore must still be delivered.
-        self.wake();
         Ok(())
     }
 
@@ -285,17 +289,30 @@ impl UiInvalidationHandle {
         {
             return false;
         }
-        let target = self
-            .inner
-            .target
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_ref()
-            .map(|(_, target)| target.clone());
-        if let Some(target) = target {
-            target();
-        }
+        self.wake();
         true
+    }
+
+    /// Publishes an application-owned display snapshot only when it changed.
+    /// Returns whether the value changed, even if a previous frame is pending.
+    /// The state lock is released before waking the host or dropping the old value.
+    pub fn publish_if_changed<T: PartialEq>(
+        &self,
+        state: &std::sync::Mutex<T>,
+        next: T,
+    ) -> ZsuiResult<bool> {
+        let previous = {
+            let mut current = state.lock().map_err(|_| {
+                ZsuiError::host("publish_view_state", "application state lock is poisoned")
+            })?;
+            if *current == next {
+                return Ok(false);
+            }
+            std::mem::replace(&mut *current, next)
+        };
+        self.request_rebuild();
+        drop(previous);
+        Ok(true)
     }
 
     fn wake(&self) {
@@ -1768,6 +1785,7 @@ pub(crate) struct NativeViewInputRuntime {
     ui_command_view: Option<ViewNode<UiCommand>>,
     live_view: Option<SharedLiveViewRuntime>,
     invalidation_handle: Option<UiInvalidationHandle>,
+    pointer_paint_pending: bool,
     resource_policy: NativeWindowResourcePolicy,
     view_suspended: bool,
     #[cfg(feature = "window-chrome")]
@@ -1789,6 +1807,9 @@ pub(crate) struct NativeViewInputRuntime {
     #[cfg(feature = "toast")]
     toast: crate::toast::ZsToastRuntime,
     text_edit: Option<NativeTextEditState>,
+    /// Numeric positions only. Never retain a value, IME buffer or password.
+    #[cfg(feature = "textbox")]
+    suspended_editor: Option<Box<(NativeTextEditState, bool)>>,
     /// Enter just submitted a text input; swallow the matching carriage-return
     /// character so a multiline editor does not gain a trailing line break.
     #[cfg(feature = "textbox")]
@@ -2154,6 +2175,7 @@ impl NativeViewInputRuntime {
             ui_command_view,
             live_view,
             invalidation_handle: None,
+            pointer_paint_pending: false,
             resource_policy,
             view_suspended: false,
             #[cfg(feature = "window-chrome")]
@@ -2175,6 +2197,8 @@ impl NativeViewInputRuntime {
             #[cfg(feature = "toast")]
             toast: crate::toast::ZsToastRuntime::default(),
             text_edit: None,
+            #[cfg(feature = "textbox")]
+            suspended_editor: None,
             #[cfg(feature = "textbox")]
             submit_return_pending: false,
             #[cfg(feature = "text-input-core")]
@@ -2264,12 +2288,36 @@ impl NativeViewInputRuntime {
         let Some(runtime) = self.live_view.clone() else {
             return false;
         };
+        #[cfg(feature = "textbox")]
+        let editor = self.text_edit.and_then(|state| {
+            if self.focused_widget != Some(state.widget) || !state.widget.has_stable_identity() {
+                return None;
+            }
+            let descriptor = self.widget_editable_text_descriptor(state.widget)?;
+            (!descriptor.secure
+                && descriptor.change_kind == crate::view::ViewTextEditChangeKind::TextEdited)
+                .then(|| Box::new((state, descriptor.multiline)))
+        });
         if !runtime.suspend() {
             return false;
         }
+        #[cfg(feature = "textbox")]
+        {
+            self.suspended_editor = editor;
+        }
         self.view_suspended = true;
+        self.pointer_paint_pending = false;
         self.interaction_plan = None;
         self.animation_epoch = None;
+        #[cfg(feature = "canvas")]
+        {
+            self.canvas_pointer = None;
+            self.canvas_hover = None;
+        }
+        #[cfg(feature = "textbox")]
+        {
+            self.submit_return_pending = false;
+        }
         self.focused_widget = None;
         #[cfg(any(
             feature = "command-palette",
@@ -2349,6 +2397,11 @@ impl NativeViewInputRuntime {
         {
             self.toast = crate::toast::ZsToastRuntime::default();
         }
+        // Both the input runtime and the retained View own the last table.
+        // Drop it after suspension so the replacement cannot trigger layout.
+        self.clear_native_text_measurements();
+        self.text_shaping.set_text_bounds(None);
+        self.text_shaping.set_font(None);
         self.text_shaping.release_idle_memory();
         true
     }
@@ -2358,10 +2411,12 @@ impl NativeViewInputRuntime {
             return None;
         }
         let runtime = self.live_view.clone()?;
-        let update = runtime.resume();
+        // Claim the old frame before calling application code. A producer
+        // publishing during resume must be able to schedule a subsequent frame.
         if let Some(handle) = &self.invalidation_handle {
             handle.take_request();
         }
+        let update = runtime.resume();
         self.view_suspended = false;
         self.animation_epoch = Some(std::time::Instant::now());
         self.interaction_plan = Some(runtime.interaction_plan());
@@ -2372,6 +2427,22 @@ impl NativeViewInputRuntime {
             return None;
         }
         let plan = self.stabilize_native_text_layout(runtime.draw_plan());
+        #[cfg(feature = "textbox")]
+        if let Some(saved) = self.suspended_editor.take() {
+            let (state, multiline) = *saved;
+            let compatible = self.widget_editable_text_descriptor(state.widget)
+                == Some(crate::view::ViewEditableTextDescriptor::textbox(multiline));
+            if compatible && self.focused_widget.is_none() {
+                if let Some(target) = self
+                    .current_interaction_plan()
+                    .and_then(|plan| plan.focus_target_for_widget(state.widget))
+                {
+                    self.focused_widget = Some(state.widget);
+                    self.text_edit = Some(state);
+                    self.ensure_text_edit_for_target(target);
+                }
+            }
+        }
         Some(self.compose_input_visuals(plan))
     }
 
@@ -2389,34 +2460,110 @@ impl NativeViewInputRuntime {
             .map(|handle| handle.bind(target))
     }
 
-    /// Consumes one externally requested rebuild on the native UI thread.
-    pub(crate) fn refresh_invalidated_view(&mut self) -> NativeViewInputDispatchReport {
+    pub(crate) fn has_invalidation_command(&self) -> bool {
+        !self.effect_window.is_closed()
+            && self
+                .invalidation_handle
+                .as_ref()
+                .is_some_and(UiInvalidationHandle::has_commands)
+    }
+
+    /// Commands must run even when the window cannot draw. Keep the frame
+    /// request pending until the host actually prepares a frame.
+    pub(crate) fn dispatch_invalidation_command(
+        &mut self,
+    ) -> Option<NativeViewInputDispatchReport> {
         if self.effect_window.is_closed() {
-            return NativeViewInputDispatchReport::default();
+            return None;
         }
-        let Some(handle) = self.invalidation_handle.clone() else {
-            return NativeViewInputDispatchReport::default();
-        };
-        if let Some(command) = handle.take_command() {
-            let report = self.dispatch_app_command(command);
-            // Do not consume a pending redraw while delivering a command.
-            if handle.has_commands()
-                || (!self.view_suspended
-                    && handle
-                        .inner
-                        .pending
-                        .load(std::sync::atomic::Ordering::Acquire))
-            {
-                handle.wake();
+        let handle = self.invalidation_handle.clone()?;
+        let command = handle.take_command()?;
+        if handle.has_commands() {
+            handle.wake();
+        }
+        Some(self.dispatch_app_command(command))
+    }
+
+    pub(crate) fn frame_rebuild_pending(&self) -> bool {
+        !self.view_suspended
+            && !self.effect_window.is_closed()
+            && self.invalidation_handle.as_ref().is_some_and(|handle| {
+                handle
+                    .inner
+                    .pending
+                    .load(std::sync::atomic::Ordering::Acquire)
+            })
+    }
+
+    /// Paint callbacks carry the current input state. A missing drag flag
+    /// would otherwise look like a release to the host's event adapter.
+    fn populate_frame_input(&self, report: &mut NativeViewInputDispatchReport) {
+        report.hit_target_count = self.hit_target_count();
+        report.focused_widget = self.focused_widget.map(|widget| widget.0);
+        report.ime_caret_rect = self.text_input_caret_rect();
+        report.ime_preedit_text = self
+            .ime_preedit
+            .as_ref()
+            .map(|state| state.text.report_text());
+        report.ime_selection = self.ime_preedit.as_ref().and_then(|state| state.selection);
+        self.populate_text_report(report);
+        self.populate_drag_state(report);
+    }
+
+    pub(crate) fn populate_drag_state(&self, report: &mut NativeViewInputDispatchReport) {
+        report.text_drag_active = self.text_drag.is_some();
+        #[cfg(feature = "resize")]
+        {
+            report.resize_drag_active = self.resize_drag.is_some();
+        }
+        #[cfg(feature = "canvas")]
+        {
+            report.canvas_pointer_drag_active = self.canvas_pointer.is_some();
+            if let Some(capture) = self.canvas_pointer {
+                report.canvas_pointer_button = Some(capture.button);
             }
-            return report;
         }
-        if self.view_suspended || !handle.take_request() {
-            return NativeViewInputDispatchReport::default();
+        #[cfg(feature = "slider")]
+        {
+            report.slider_drag_active = self.slider_drag.is_some();
         }
-        let Some(runtime) = self.live_view.clone() else {
-            return NativeViewInputDispatchReport::default();
-        };
+        #[cfg(feature = "scroll")]
+        {
+            report.scrollbar_drag_active = self.scrollbar_drag.is_some();
+        }
+        #[cfg(feature = "virtual-list")]
+        {
+            report.items_repeater_scrollbar_drag_active =
+                self.items_repeater_scrollbar_drag.is_some();
+        }
+        #[cfg(feature = "color-picker")]
+        {
+            report.color_picker_drag_active = self.color_picker_drag.is_some();
+        }
+    }
+
+    /// Claim one frame before reading application state. Never drain in a
+    /// loop here: a continuous producer must not starve presentation.
+    pub(crate) fn refresh_invalidated_frame(&mut self) -> Option<NativeViewInputDispatchReport> {
+        if self.view_suspended || self.effect_window.is_closed() {
+            return None;
+        }
+        let pointer_changed = std::mem::take(&mut self.pointer_paint_pending);
+        if !self.frame_rebuild_pending() {
+            return pointer_changed.then(|| {
+                let mut report = NativeViewInputDispatchReport {
+                    handled: true,
+                    redraw_plan: self.current_composed_draw_plan(),
+                    ..NativeViewInputDispatchReport::default()
+                };
+                self.populate_frame_input(&mut report);
+                report
+            });
+        }
+        let runtime = self.live_view.clone()?;
+        if !self.invalidation_handle.as_ref()?.take_request() {
+            return None;
+        }
 
         let previous_interaction_plan = self.current_interaction_plan();
         let update = runtime.refresh();
@@ -2431,8 +2578,6 @@ impl NativeViewInputRuntime {
             message_count: update.message_count,
             app_command_count: update.commands.len(),
             ui_command_count: update.ui_commands.len(),
-            hit_target_count: self.hit_target_count(),
-            focused_widget: self.focused_widget.map(|widget| widget.0),
             ..NativeViewInputDispatchReport::default()
         };
         self.pending_app_commands.extend(update.commands);
@@ -2447,22 +2592,15 @@ impl NativeViewInputRuntime {
         {
             report.handled |= self.sync_toast_runtime(std::time::Instant::now());
         }
-        report.hit_target_count = self.hit_target_count();
-        report.focused_widget = self.focused_widget.map(|widget| widget.0);
-        report.ime_caret_rect = self.text_input_caret_rect();
-        report.ime_preedit_text = self
-            .ime_preedit
-            .as_ref()
-            .map(|state| state.text.report_text());
-        report.ime_selection = self.ime_preedit.as_ref().and_then(|state| state.selection);
-        self.populate_text_report(&mut report);
+        self.populate_frame_input(&mut report);
         if update.redraw || report.handled {
             report.redraw_plan = stabilized_plan
                 .map(|plan| self.compose_input_visuals(plan))
                 .or_else(|| self.current_composed_draw_plan());
         }
-        report
+        Some(report)
     }
+
     /// Refreshes logical geometry after the host's physical backing scale changes.
     /// Host coordinates remain logical on AppKit/GTK/Wayland; do not scale DP twice.
     pub(crate) fn display_scale_changed(&mut self) -> NativeViewInputDispatchReport {
@@ -2478,12 +2616,12 @@ impl NativeViewInputRuntime {
     pub(crate) fn set_text_shaping_backend(
         &mut self,
         backend: crate::native_input_visuals::NativeTextShapingBackend,
-    ) {
+    ) -> bool {
         self.clear_native_text_measurements();
         self.text_shaping = backend;
         self.text_shaping
             .set_context(self.dpi, self.typography_scale());
-        self.refresh_native_text_measurements();
+        self.refresh_native_text_measurements()
     }
 
     fn clear_native_text_measurements(&mut self) {
@@ -2590,6 +2728,9 @@ impl NativeViewInputRuntime {
             .current_interaction_plan()?
             .hit_target_for_widget(widget)?;
         let bounds = target.bounds;
+        if bounds.width <= 0 || bounds.height <= 0 {
+            return None;
+        }
         #[cfg(feature = "resize")]
         if let crate::ViewHitTargetKind::ResizeHandle(handle) = target.kind {
             let start = Point {
@@ -2611,16 +2752,20 @@ impl NativeViewInputRuntime {
             };
             return Some((start, start, end));
         }
-        let y = bounds.y + (bounds.height / 2).max(1);
-        let inset = (bounds.width / 4).max(4);
+        let y = bounds.y.saturating_add(bounds.height / 2);
+        // In a wide editor both quarter points can be past the last glyph.
+        // Drag across the text even for a short value, staying in the cell.
+        let inset = if self.target_accepts_text_input(target) {
+            1
+        } else {
+            (bounds.width / 4).max(4)
+        }
+        .min((bounds.width - 1) / 2);
         let left = bounds.x.saturating_add(inset);
-        let right = bounds
-            .x
-            .saturating_add(bounds.width.saturating_sub(inset))
-            .max(left);
+        let right = bounds.x.saturating_add(bounds.width - 1 - inset);
         Some((
             Point {
-                x: bounds.x + (bounds.width / 2).max(1),
+                x: bounds.x.saturating_add(bounds.width / 2),
                 y,
             },
             Point { x: right, y },
@@ -3958,7 +4103,32 @@ impl NativeViewInputRuntime {
         point: Point,
         modifiers: ZsPointerModifiers,
     ) -> NativeViewInputDispatchReport {
-        self.dispatch_pointer_move_at_with_modifiers(point, std::time::Instant::now(), modifiers)
+        self.dispatch_pointer_move_at_with_modifiers(
+            point,
+            std::time::Instant::now(),
+            modifiers,
+            false,
+        )
+    }
+
+    /// Route every input event immediately. Pure hover changes only need the
+    /// last visual state when the desktop host draws its next frame.
+    pub(crate) fn dispatch_frame_pointer_move(
+        &mut self,
+        point: Point,
+        modifiers: ZsPointerModifiers,
+    ) -> (NativeViewInputDispatchReport, bool) {
+        let was_pending = self.pointer_paint_pending;
+        let report = self.dispatch_pointer_move_at_with_modifiers(
+            point,
+            std::time::Instant::now(),
+            modifiers,
+            true,
+        );
+        if report.redraw_plan.is_some() {
+            self.pointer_paint_pending = false;
+        }
+        (report, !was_pending && self.pointer_paint_pending)
     }
 
     pub(crate) fn dispatch_pointer_move_at(
@@ -3966,15 +4136,22 @@ impl NativeViewInputRuntime {
         point: Point,
         now: std::time::Instant,
     ) -> NativeViewInputDispatchReport {
-        self.dispatch_pointer_move_at_with_modifiers(point, now, ZsPointerModifiers::default())
+        self.dispatch_pointer_move_at_with_modifiers(
+            point,
+            now,
+            ZsPointerModifiers::default(),
+            false,
+        )
     }
 
-    pub(crate) fn dispatch_pointer_move_at_with_modifiers(
+    fn dispatch_pointer_move_at_with_modifiers(
         &mut self,
         point: Point,
         now: std::time::Instant,
         modifiers: ZsPointerModifiers,
+        defer_hover: bool,
     ) -> NativeViewInputDispatchReport {
+        let _ = defer_hover;
         #[cfg(not(feature = "canvas"))]
         let _ = modifiers;
         let mut report = NativeViewInputDispatchReport {
@@ -4019,7 +4196,13 @@ impl NativeViewInputRuntime {
                 .current_interaction_plan()
                 .and_then(|plan| plan.hit_target_at(point))
                 .and_then(native_pointer_visual_key);
-            self.update_pointer_visual_state(hovered, self.pointer_pressed, &mut report);
+            if defer_hover && report.redraw_plan.is_none() {
+                if self.record_pointer_visual_state(hovered, self.pointer_pressed, &mut report) {
+                    self.pointer_paint_pending = true;
+                }
+            } else {
+                self.update_pointer_visual_state(hovered, self.pointer_pressed, &mut report);
+            }
         }
         #[cfg(feature = "menu-flyout")]
         match self
@@ -6055,6 +6238,7 @@ impl NativeViewInputRuntime {
                         report,
                     );
                 }
+                report.ime_caret_rect = self.text_input_caret_rect();
                 return report;
             }
         }
@@ -6631,7 +6815,39 @@ impl NativeViewInputRuntime {
         if matches!(key, NativeViewKey::Up | NativeViewKey::Down) {
             let offset = if key == NativeViewKey::Up { -1 } else { 1 };
             if let Some((next_widget, _index)) = self.widget_list_relative_widget(widget, offset) {
-                if let Some(next_target) = interaction_plan.hit_target_for_widget(next_widget) {
+                let mut scrolled = false;
+                for (owner, mut delta_y) in self.list_row_scroll_deltas(next_widget) {
+                    // An inner scroll can rebuild or remove the outer viewport.
+                    if scrolled {
+                        let Some((_, fresh)) = self
+                            .list_row_scroll_deltas(next_widget)
+                            .into_iter()
+                            .find(|(id, _)| *id == owner)
+                        else {
+                            continue;
+                        };
+                        delta_y = fresh;
+                    }
+                    if delta_y.0 == 0.0 {
+                        continue;
+                    }
+                    scrolled = true;
+                    report.handled = true;
+                    report = self.dispatch_view_event(
+                        ViewEvent::ScrollBy {
+                            widget: owner,
+                            delta_y,
+                        },
+                        report,
+                    );
+                }
+                let next_target = if !scrolled {
+                    interaction_plan.hit_target_for_widget(next_widget)
+                } else {
+                    self.current_interaction_plan()
+                        .and_then(|p| p.hit_target_for_widget(next_widget))
+                };
+                if let Some(next_target) = next_target {
                     report.handled = true;
                     self.focus_target(next_target, &mut report);
                     #[cfg(feature = "tooltip")]
@@ -6642,6 +6858,9 @@ impl NativeViewInputRuntime {
                         },
                         report,
                     );
+                }
+                if scrolled {
+                    return report;
                 }
             }
         }
@@ -7571,16 +7790,8 @@ impl NativeViewInputRuntime {
         }
         let mut report = reload_report;
         report.handled |= changed || self.has_pending_dispatch();
-        report.hit_target_count = self.hit_target_count();
-        report.focused_widget = self.focused_widget.map(|widget| widget.0);
         report.redraw_plan = changed.then(|| self.current_composed_draw_plan()).flatten();
-        report.ime_preedit_text = self
-            .ime_preedit
-            .as_ref()
-            .map(|state| state.text.report_text());
-        report.ime_selection = self.ime_preedit.as_ref().and_then(|state| state.selection);
-        report.ime_caret_rect = self.text_input_caret_rect();
-        self.populate_text_report(&mut report);
+        self.populate_frame_input(&mut report);
         #[cfg(feature = "toast")]
         self.sync_toast_runtime(now);
         report
@@ -7611,14 +7822,45 @@ impl NativeViewInputRuntime {
         pressed: Option<NativePointerVisualKey>,
         report: &mut NativeViewInputDispatchReport,
     ) {
+        if self.record_pointer_visual_state(hovered, pressed, report) {
+            self.pointer_paint_pending = false;
+            report.redraw_plan = self.current_composed_draw_plan();
+        }
+    }
+
+    #[cfg(any(
+        feature = "auto-suggest",
+        feature = "button",
+        feature = "breadcrumb",
+        feature = "color-picker",
+        feature = "command-palette",
+        feature = "date-picker",
+        feature = "dialog",
+        feature = "grid-view",
+        feature = "info-bar",
+        feature = "teaching-tip",
+        feature = "password-box",
+        feature = "tabs",
+        feature = "time-picker",
+        feature = "toast",
+        feature = "toggle-button",
+        feature = "table",
+        feature = "tree"
+    ))]
+    fn record_pointer_visual_state(
+        &mut self,
+        hovered: Option<NativePointerVisualKey>,
+        pressed: Option<NativePointerVisualKey>,
+        report: &mut NativeViewInputDispatchReport,
+    ) -> bool {
         if self.pointer_hover == hovered && self.pointer_pressed == pressed {
-            return;
+            return false;
         }
         self.pointer_hover = hovered;
         self.pointer_pressed = pressed;
         report.handled = true;
         report.pointer_visual_changed = true;
-        report.redraw_plan = self.current_composed_draw_plan();
+        true
     }
 
     fn compose_ime_preedit(&self, mut plan: NativeDrawPlan) -> NativeDrawPlan {
@@ -8796,6 +9038,17 @@ impl NativeViewInputRuntime {
     }
 
     #[cfg(feature = "list")]
+    fn list_row_scroll_deltas(&self, widget: crate::WidgetId) -> Vec<(crate::WidgetId, Dp)> {
+        if let Some(runtime) = &self.live_view {
+            runtime.list_row_scroll_deltas(widget)
+        } else {
+            self.ui_command_view
+                .as_ref()
+                .map(|v| v.list_row_scroll_deltas(widget))
+                .unwrap_or_default()
+        }
+    }
+    #[cfg(feature = "list")]
     fn widget_list_relative_widget(
         &self,
         widget: crate::WidgetId,
@@ -8942,18 +9195,41 @@ impl NativeViewInputRuntime {
             report.focus_visual_changed = true;
         }
         self.sync_text_edit();
+        self.finish_dispatch_with_edits(
+            report,
+            focus_request,
+            #[cfg(feature = "text-input-core")]
+            text_edit_commands,
+        )
+    }
+
+    fn finish_dispatch_with_edits(
+        &mut self,
+        mut report: NativeViewInputDispatchReport,
+        focus_request: Option<crate::WidgetId>,
+        #[cfg(feature = "text-input-core")] text_edit_commands: Vec<
+            crate::ZsTextEditCommandRequest,
+        >,
+    ) -> NativeViewInputDispatchReport {
+        // Resolve requested focus against the measured geometry. A focus
+        // change supplies a fully decorated plan and supersedes the raw one.
+        let plan = report
+            .redraw_plan
+            .take()
+            .map(|plan| self.stabilize_native_text_layout(plan));
         if let Some(target) = focus_request.and_then(|widget| {
             self.current_interaction_plan()
                 .and_then(|plan| plan.focus_target_for_widget(widget))
         }) {
             self.focus_target(target, &mut report);
         }
+        if report.redraw_plan.is_none() {
+            report.redraw_plan = plan.map(|plan| self.compose_input_visuals(plan));
+        }
+        // An edit can dispatch another View event. Its returned plan already
+        // includes the selection, caret and IME decorations.
         #[cfg(feature = "text-input-core")]
         self.dispatch_text_edit_commands(text_edit_commands, &mut report);
-        if let Some(plan) = report.redraw_plan.take() {
-            let plan = self.stabilize_native_text_layout(plan);
-            report.redraw_plan = Some(self.compose_input_visuals(plan));
-        }
         report.focused_widget = self.focused_widget.map(|widget| widget.0);
         report.ime_preedit_text = self
             .ime_preedit
@@ -9029,11 +9305,10 @@ impl NativeViewInputRuntime {
             .filter(|state| state.widget == widget)
             .unwrap_or_else(|| NativeTextEditState::at_end(widget, &value));
         state.clamp(&value);
-        let mut clipboard = crate::NativeClipboardService::new();
+        let mut clipboard = crate::desktop_runtime::editor_clipboard();
         let result = apply_text_edit_command(
             request.command,
-            descriptor.capabilities,
-            descriptor.secure,
+            descriptor,
             widget,
             &mut value,
             &mut state.selection,
@@ -9133,28 +9408,15 @@ impl NativeViewInputRuntime {
         &mut self,
         command: crate::ZsTextEditCommand,
     ) -> NativeViewInputDispatchReport {
-        let mut report = NativeViewInputDispatchReport {
-            hit_target_count: self.hit_target_count(),
-            focused_widget: self.focused_widget.map(|widget| widget.0),
-            ..NativeViewInputDispatchReport::default()
-        };
-        self.dispatch_text_edit_commands(
+        self.finish_dispatch_with_edits(
+            NativeViewInputDispatchReport {
+                hit_target_count: self.hit_target_count(),
+                focused_widget: self.focused_widget.map(|widget| widget.0),
+                ..NativeViewInputDispatchReport::default()
+            },
+            None,
             vec![crate::ZsTextEditCommandRequest::focused(command)],
-            &mut report,
-        );
-        if let Some(plan) = report.redraw_plan.take() {
-            let plan = self.stabilize_native_text_layout(plan);
-            report.redraw_plan = Some(self.compose_input_visuals(plan));
-        }
-        report.focused_widget = self.focused_widget.map(|widget| widget.0);
-        report.ime_preedit_text = self
-            .ime_preedit
-            .as_ref()
-            .map(|state| state.text.report_text());
-        report.ime_selection = self.ime_preedit.as_ref().and_then(|state| state.selection);
-        report.ime_caret_rect = self.text_input_caret_rect();
-        self.populate_text_report(&mut report);
-        report
+        )
     }
 
     pub(crate) fn dispatch_app_command(
@@ -9263,27 +9525,12 @@ impl NativeViewInputRuntime {
             report.focus_visual_changed = true;
         }
         self.sync_text_edit();
-        if let Some(target) = focus_request.and_then(|widget| {
-            self.current_interaction_plan()
-                .and_then(|plan| plan.focus_target_for_widget(widget))
-        }) {
-            self.focus_target(target, &mut report);
-        }
-        #[cfg(feature = "text-input-core")]
-        self.dispatch_text_edit_commands(text_edit_commands, &mut report);
-        if let Some(plan) = report.redraw_plan.take() {
-            let plan = self.stabilize_native_text_layout(plan);
-            report.redraw_plan = Some(self.compose_input_visuals(plan));
-        }
-        report.focused_widget = self.focused_widget.map(|widget| widget.0);
-        report.ime_preedit_text = self
-            .ime_preedit
-            .as_ref()
-            .map(|state| state.text.report_text());
-        report.ime_selection = self.ime_preedit.as_ref().and_then(|state| state.selection);
-        report.ime_caret_rect = self.text_input_caret_rect();
-        self.populate_text_report(&mut report);
-        report
+        self.finish_dispatch_with_edits(
+            report,
+            focus_request,
+            #[cfg(feature = "text-input-core")]
+            text_edit_commands,
+        )
     }
 
     pub(crate) fn dispatch_window_close_requested(&mut self) -> NativeViewInputDispatchReport {
@@ -9548,27 +9795,12 @@ impl NativeViewInputRuntime {
             report.focus_visual_changed = true;
         }
         self.sync_text_edit();
-        if let Some(target) = focus_request.and_then(|widget| {
-            self.current_interaction_plan()
-                .and_then(|plan| plan.focus_target_for_widget(widget))
-        }) {
-            self.focus_target(target, &mut report);
-        }
-        #[cfg(feature = "text-input-core")]
-        self.dispatch_text_edit_commands(text_edit_commands, &mut report);
-        if let Some(plan) = report.redraw_plan.take() {
-            let plan = self.stabilize_native_text_layout(plan);
-            report.redraw_plan = Some(self.compose_input_visuals(plan));
-        }
-        report.focused_widget = self.focused_widget.map(|widget| widget.0);
-        report.ime_preedit_text = self
-            .ime_preedit
-            .as_ref()
-            .map(|state| state.text.report_text());
-        report.ime_selection = self.ime_preedit.as_ref().and_then(|state| state.selection);
-        report.ime_caret_rect = self.text_input_caret_rect();
-        self.populate_text_report(&mut report);
-        report
+        self.finish_dispatch_with_edits(
+            report,
+            focus_request,
+            #[cfg(feature = "text-input-core")]
+            text_edit_commands,
+        )
     }
 
     #[cfg(all(feature = "accessibility", feature = "text-input-core"))]
@@ -9708,13 +9940,13 @@ impl NativeViewInputRuntime {
         report.redraw_plan = Some(runtime.draw_plan());
     }
 
-    pub(crate) fn backend_runtime(&self) -> Option<Self> {
+    pub(crate) fn into_backend_runtime(self) -> Option<Self> {
         if self.live_view.is_none()
             && (self.interaction_plan.is_none() || self.ui_command_view.is_none())
         {
             return None;
         }
-        Some(self.clone())
+        Some(self)
     }
 }
 
@@ -9971,6 +10203,7 @@ pub(crate) fn record_native_view_input_reports(
             NativeViewSmokeInput::Move(_) => report.native_view_pointer_move_count += 1,
             NativeViewSmokeInput::Click(_) | NativeViewSmokeInput::ClickWidget(_) => {
                 report.native_view_click_count += 1;
+                report.native_view_unhandled_click_count += usize::from(!handled);
                 report.native_view_pointer_down_count += 1;
                 report.native_view_pointer_up_count += 1;
             }
@@ -10695,12 +10928,15 @@ impl NativeWindowBuilder {
         app(self.app_name).window(self.window).build()
     }
 
-    pub fn run(self) -> ZsuiResult<ZsuiAppRuntime> {
-        let draw_plan = self.draw_plan.clone();
+    pub fn run(mut self) -> ZsuiResult<ZsuiAppRuntime> {
+        let draw_plan = self.draw_plan.take();
         let view_runtime = self.native_view_input_runtime();
-        let shell_runtime = self.shell_runtime.clone();
+        let shell_runtime = self.shell_runtime.take();
         let app = self.build()?;
-        let mut host = NativeWindowHost::new();
+        let mut host = NativeWindowHost {
+            consume_launch_state: true,
+            ..NativeWindowHost::new()
+        };
         host.set_next_window_draw_plan(draw_plan);
         host.set_next_window_view_runtime(view_runtime);
         host.set_next_window_shell_runtime(shell_runtime);
@@ -10708,12 +10944,12 @@ impl NativeWindowBuilder {
     }
 
     pub fn run_smoke(
-        self,
+        mut self,
         options: NativeWindowSmokeRunOptions,
     ) -> ZsuiResult<NativeWindowSmokeRunReport> {
-        let draw_plan = self.draw_plan.clone();
+        let draw_plan = self.draw_plan.take();
         let view_runtime = self.native_view_input_runtime();
-        let shell_runtime = self.shell_runtime.clone();
+        let shell_runtime = self.shell_runtime.take();
         let app = self.build()?;
         let mut host = NativeWindowHost::new();
         for window in &app.windows {
@@ -10721,8 +10957,8 @@ impl NativeWindowBuilder {
         }
         host.set_window_draw_plan(0, draw_plan);
         crate::desktop_runtime::run_smoke_event_loop(
-            host.windows.clone(),
-            host.draw_plans.clone(),
+            host.windows,
+            host.draw_plans,
             view_runtime,
             shell_runtime,
             options,
@@ -11019,6 +11255,9 @@ impl TypedNativeWindowBuilder<NativeWindowContentReady> {
 #[derive(Debug, Clone)]
 pub struct NativeWindowHost {
     inner: MemoryHost,
+    // Explicit low-level hosts retain their inspectable launch records.
+    // A consumed WindowBuilder never needs a second copy during the loop.
+    consume_launch_state: bool,
     windows: Vec<WindowSpec>,
     trays: Vec<TraySpec>,
     draw_plans: Vec<Option<NativeDrawPlan>>,
@@ -11033,6 +11272,7 @@ impl NativeWindowHost {
     pub fn new() -> Self {
         Self {
             inner: MemoryHost::with_capabilities(HostCapabilities::current_native_window_host()),
+            consume_launch_state: false,
             windows: Vec::new(),
             trays: Vec::new(),
             draw_plans: Vec::new(),
@@ -11210,13 +11450,23 @@ impl ZsuiHost for NativeWindowHost {
                     .map(|record| record.spec.clone()),
             );
         }
-        crate::desktop_runtime::run_event_loop(
-            self.windows.clone(),
-            self.trays.clone(),
-            self.draw_plans.clone(),
-            self.view_runtimes.clone(),
-            self.shell_runtimes.clone(),
-        )
+        if self.consume_launch_state {
+            crate::desktop_runtime::run_event_loop(
+                std::mem::take(&mut self.windows),
+                std::mem::take(&mut self.trays),
+                std::mem::take(&mut self.draw_plans),
+                std::mem::take(&mut self.view_runtimes),
+                std::mem::take(&mut self.shell_runtimes),
+            )
+        } else {
+            crate::desktop_runtime::run_event_loop(
+                self.windows.clone(),
+                self.trays.clone(),
+                self.draw_plans.clone(),
+                self.view_runtimes.clone(),
+                self.shell_runtimes.clone(),
+            )
+        }
     }
 }
 
@@ -11254,6 +11504,23 @@ impl crate::NativeDialogService for NativeWindowHost {
     }
 }
 
+#[cfg(all(
+    test,
+    feature = "ui-document-runtime",
+    feature = "textbox",
+    feature = "list",
+    feature = "button",
+    feature = "label",
+    feature = "icon",
+    feature = "accessibility"
+))]
+#[path = "native_recipe_tests.rs"]
+mod native_recipe_tests;
+
+#[cfg(all(test, feature = "textbox"))]
+#[path = "native_editor_tests.rs"]
+mod native_editor_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -11281,6 +11548,38 @@ mod tests {
         assert_eq!(app.windows[0].width, 800);
         assert_eq!(app.windows[0].min_width, Some(480));
         assert!(app.windows[0].always_on_top);
+    }
+
+    #[test]
+    fn publishing_an_unchanged_snapshot_never_wakes_the_host() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc, Mutex,
+        };
+        let wake = UiInvalidationHandle::new();
+        let state = Arc::new(Mutex::new("offline".to_owned()));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (counter, published) = (calls.clone(), state.clone());
+        let _binding = wake.bind(move || {
+            assert!(
+                published.try_lock().is_ok(),
+                "state still locked during wake"
+            );
+            counter.fetch_add(1, Ordering::SeqCst);
+        });
+        for _ in 0..1_000 {
+            assert!(!wake
+                .publish_if_changed(&state, "offline".to_owned())
+                .unwrap());
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert!(wake.publish_if_changed(&state, "opening".into()).unwrap());
+        assert!(wake.publish_if_changed(&state, "online".into()).unwrap());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(state.lock().unwrap().as_str(), "online");
+        assert!(wake.take_request());
+        assert!(!wake.publish_if_changed(&state, "online".into()).unwrap());
+        assert!(!wake.take_request());
     }
 
     #[test]
@@ -11331,7 +11630,7 @@ mod tests {
             count.fetch_add(1, Ordering::SeqCst);
         });
         assert_eq!(wakes.load(Ordering::SeqCst), 1);
-        let report = runtime.refresh_invalidated_view();
+        let report = runtime.refresh_invalidated_frame().unwrap();
         assert!(report.handled);
         assert!(report
             .redraw_plan
@@ -11343,7 +11642,7 @@ mod tests {
         value.store(43, Ordering::SeqCst);
         assert!(handle.request_rebuild());
         assert_eq!(wakes.load(Ordering::SeqCst), 2);
-        let report = runtime.refresh_invalidated_view();
+        let report = runtime.refresh_invalidated_frame().unwrap();
         assert!(report
             .redraw_plan
             .unwrap()
@@ -11351,6 +11650,136 @@ mod tests {
             .iter()
             .any(|command| matches!(command,
             NativeDrawCommand::Text(text) if text.text == "43")));
+    }
+
+    #[cfg(feature = "button")]
+    #[test]
+    fn frame_rebuild_coalesces_hover_without_reducing_input_or_rebuilding_state() {
+        let builder = native_window("Hover").size(160, 80).stateful_view(
+            (),
+            |_| {
+                crate::column([
+                    crate::button("One")
+                        .id(crate::WidgetId::new(1))
+                        .on_click(()),
+                    crate::button("Two")
+                        .id(crate::WidgetId::new(2))
+                        .on_click(()),
+                ])
+            },
+            |_, (), _| {},
+        );
+        let mut runtime = builder.native_view_input_runtime();
+        let revision = runtime.live_view_revision();
+        let targets = runtime.current_interaction_plan().unwrap().hit_targets;
+        assert_eq!(targets.len(), 2);
+        let points = targets
+            .iter()
+            .map(|target| Point {
+                x: target.bounds.x + 1,
+                y: target.bounds.y + 1,
+            })
+            .collect::<Vec<_>>();
+        for index in 0..100 {
+            let (report, request) = runtime
+                .dispatch_frame_pointer_move(points[index % 2], ZsPointerModifiers::default());
+            assert!(report.pointer_visual_changed);
+            assert!(report.redraw_plan.is_none());
+            assert_eq!(request, index == 0);
+        }
+        let mut reference = builder.native_view_input_runtime();
+        let expected = reference
+            .dispatch_pointer_move(points[1])
+            .redraw_plan
+            .unwrap();
+        let frame = runtime.refresh_invalidated_frame().unwrap();
+        assert_eq!(frame.redraw_plan.unwrap(), expected);
+        assert_eq!(runtime.live_view_revision(), revision);
+        assert!(runtime.refresh_invalidated_frame().is_none());
+        assert_eq!(runtime.dispatch_pointer_click(points[1]).message_count, 1);
+    }
+
+    #[cfg(feature = "label")]
+    #[test]
+    fn frame_rebuild_coalesces_until_draw_and_preserves_requests_during_draw_and_resume() {
+        use std::sync::{
+            atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
+            Arc,
+        };
+
+        let handle = UiInvalidationHandle::new();
+        let value = Arc::new(AtomicUsize::new(0));
+        let builds = Arc::new(AtomicUsize::new(0));
+        let publish_during_build = Arc::new(AtomicBool::new(false));
+        let mut runtime = native_window("Frame scheduling")
+            .release_view_when_hidden()
+            .invalidation_handle(handle.clone())
+            .stateful_view(
+                (),
+                {
+                    let handle = handle.clone();
+                    let value = value.clone();
+                    let builds = builds.clone();
+                    let publish = publish_during_build.clone();
+                    move |_| {
+                        builds.fetch_add(1, SeqCst);
+                        let current = value.load(SeqCst);
+                        if publish.swap(false, SeqCst) {
+                            value.fetch_add(1, SeqCst);
+                            assert!(handle.request_rebuild());
+                        }
+                        crate::text(current.to_string())
+                    }
+                },
+                |_, (): (), _| {},
+            )
+            .native_view_input_runtime();
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let _binding = runtime.bind_invalidation_target({
+            let wakes = wakes.clone();
+            move || {
+                wakes.fetch_add(1, SeqCst);
+            }
+        });
+        let initial = builds.load(SeqCst);
+        let shows = |plan: &NativeDrawPlan, expected: &str| {
+            plan.commands
+                .iter()
+                .any(|c| matches!(c, NativeDrawCommand::Text(t) if t.text == expected))
+        };
+        assert!(handle.request_rebuild());
+        assert!(runtime.dispatch_invalidation_command().is_none());
+        assert!(runtime.frame_rebuild_pending());
+        for i in 1..=1_000 {
+            value.store(i, SeqCst);
+            assert!(!handle.request_rebuild());
+        }
+        assert_eq!(wakes.load(SeqCst), 1);
+        assert_eq!(builds.load(SeqCst), initial);
+        publish_during_build.store(true, SeqCst);
+        let frame = runtime.refresh_invalidated_frame().unwrap();
+        assert!(shows(&frame.redraw_plan.unwrap(), "1000"));
+        assert_eq!(builds.load(SeqCst), initial + 1);
+        assert_eq!(wakes.load(SeqCst), 2);
+        let frame = runtime.refresh_invalidated_frame().unwrap();
+        assert!(shows(&frame.redraw_plan.unwrap(), "1001"));
+        assert!(runtime.refresh_invalidated_frame().is_none());
+        assert_eq!(builds.load(SeqCst), initial + 2);
+
+        assert!(runtime.suspend_view_when_hidden());
+        assert!(handle.request_rebuild());
+        assert!(!runtime.frame_rebuild_pending());
+        assert!(runtime.refresh_invalidated_frame().is_none());
+        publish_during_build.store(true, SeqCst);
+        assert!(shows(&runtime.resume_view_when_visible().unwrap(), "1001"));
+        let frame = runtime.refresh_invalidated_frame().unwrap();
+        assert!(shows(&frame.redraw_plan.unwrap(), "1002"));
+        assert_eq!(builds.load(SeqCst), initial + 4);
+        assert!(handle.request_rebuild());
+        runtime.shutdown_dispatch();
+        assert!(!runtime.frame_rebuild_pending());
+        assert!(runtime.refresh_invalidated_frame().is_none());
+        assert_eq!(builds.load(SeqCst), initial + 4);
     }
 
     #[test]
@@ -11391,12 +11820,12 @@ mod tests {
         handle
             .request_app_command(Command::custom("unmapped"))
             .unwrap();
-        runtime.refresh_invalidated_view();
+        assert!(runtime.dispatch_invalidation_command().is_some());
         assert!(handle
             .inner
             .pending
             .load(std::sync::atomic::Ordering::Acquire));
-        runtime.refresh_invalidated_view();
+        assert!(runtime.refresh_invalidated_frame().is_some());
         assert!(!handle
             .inner
             .pending
@@ -11470,7 +11899,7 @@ mod tests {
             target_count.fetch_add(1, Ordering::AcqRel);
         });
         handle.request_rebuild();
-        runtime.refresh_invalidated_view();
+        assert!(runtime.refresh_invalidated_frame().is_none());
         let before_command = wake_count.load(Ordering::Acquire);
         std::thread::spawn(move || {
             handle
@@ -11480,7 +11909,7 @@ mod tests {
         .join()
         .unwrap();
         assert!(wake_count.load(Ordering::Acquire) > before_command);
-        let report = runtime.refresh_invalidated_view();
+        let report = runtime.dispatch_invalidation_command().unwrap();
         assert_eq!(handled.load(Ordering::Acquire), 1);
         assert_eq!(report.window_commands, [crate::ZsWindowCommand::Show]);
         assert!(runtime.resume_view_when_visible().is_some());
@@ -11555,6 +11984,134 @@ mod tests {
         assert_eq!(app.windows[0].title, "Typed Window");
     }
 
+    #[cfg(all(
+        feature = "ui-document-runtime",
+        feature = "button",
+        feature = "icon",
+        feature = "label",
+        feature = "accessibility"
+    ))]
+    #[test]
+    fn save_card_uses_one_native_action_and_scales_only_painted_content() {
+        use crate::ui_document::{UiBindingSchema, UiDocument};
+        use crate::ui_document_runtime::ui_document_view;
+        let load = || {
+            UiDocument::from_json(include_str!("../examples/ui-documents/save-card.json")).unwrap()
+        };
+        let bindings: UiBindingSchema = serde_json::from_str(include_str!(
+            "../examples/ui-documents/save-card.bindings.json"
+        ))
+        .unwrap();
+        let make = |enabled| {
+            let mut doc = load();
+            doc.root
+                .properties
+                .insert("enabled".into(), serde_json::Value::Bool(enabled));
+            let view = ui_document_view(&doc, &bindings, &Default::default(), |action| {
+                assert_eq!(
+                    (action.binding.as_str(), action.node_id.as_str()),
+                    ("save", "save")
+                );
+                assert!(action.payload.is_null());
+            })
+            .unwrap();
+            native_window("Save")
+                .size(300, 100)
+                .stateful_view((), move |_| view.clone(), |_, (), _| {})
+                .native_view_input_runtime()
+        };
+        let id = load().root.id.widget_id();
+        let outline = |plan: &NativeDrawPlan| {
+            plan.commands
+                .iter()
+                .find_map(|cmd| match cmd {
+                    NativeDrawCommand::RoundRect { rect, .. } => Some(*rect),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        for dpi in [96.0, 144.0, 192.0] {
+            let mut input = make(true);
+            let area = Rect {
+                x: 0,
+                y: 0,
+                width: 300,
+                height: 100,
+            };
+            input.set_surface(area, Dpi::new(dpi));
+            let interaction = input.current_interaction_plan().unwrap();
+            assert_eq!(interaction.hit_targets.len(), 1);
+            assert_eq!(interaction.accessibility_nodes.len(), 1);
+            let node = &interaction.accessibility_nodes[0];
+            assert_eq!(node.role, crate::ZsAccessibilityRole::Button);
+            assert_eq!(node.label.as_deref(), Some("保存文档"));
+            let center = Point { x: 150, y: 50 };
+            let outside = Point { x: 350, y: 50 };
+            let normal = input.current_composed_draw_plan().unwrap();
+            input.dispatch_pointer_move(center);
+            input.dispatch_pointer_down(center, false);
+            let pressed = input.current_composed_draw_plan().unwrap();
+            assert_eq!(outline(&normal), area);
+            assert_eq!(
+                outline(&pressed),
+                Rect {
+                    x: 3,
+                    y: 1,
+                    width: 294,
+                    height: 98
+                }
+            );
+            assert_eq!(
+                input
+                    .current_interaction_plan()
+                    .unwrap()
+                    .hit_target_for_widget(id)
+                    .unwrap()
+                    .bounds,
+                area
+            );
+            assert!(pressed.commands.iter().any(|cmd| matches!(cmd, NativeDrawCommand::Text(t) if t.text == "保存文档" && t.size.is_some())));
+            #[cfg(all(windows, feature = "windows-gdi", feature = "native-smoke"))]
+            {
+                use crate::windows_gdi_renderer::render_windows_offscreen;
+                let raster = |plan| {
+                    render_windows_offscreen(plan, 300, 100, Dpi::new(dpi), false)
+                        .unwrap()
+                        .rgba
+                };
+                assert!(raster(&normal) != raster(&pressed));
+            }
+            input.dispatch_pointer_move(outside);
+            assert_eq!(outline(&input.current_composed_draw_plan().unwrap()), area);
+            assert_eq!(input.dispatch_pointer_up(outside).message_count, 0);
+            assert_eq!(input.dispatch_pointer_click(center).message_count, 1);
+            assert_eq!(outline(&input.current_composed_draw_plan().unwrap()), area);
+            let mut keyboard = make(true);
+            assert_eq!(
+                keyboard.dispatch_key(NativeViewKey::Tab).focused_widget,
+                Some(id.0)
+            );
+            for key in [NativeViewKey::Space, NativeViewKey::Enter] {
+                assert_eq!(keyboard.dispatch_key(key).message_count, 1);
+            }
+            assert_eq!(keyboard.dispatch_accessibility_invoke(id).message_count, 1);
+        }
+        let mut disabled = make(false);
+        assert!(disabled
+            .current_interaction_plan()
+            .unwrap()
+            .first_focus_target()
+            .is_none());
+        assert_eq!(
+            disabled
+                .dispatch_pointer_click(Point { x: 20, y: 20 })
+                .message_count,
+            0
+        );
+        assert_eq!(disabled.dispatch_accessibility_invoke(id).message_count, 0);
+        assert_eq!(disabled.dispatch_key(NativeViewKey::Space).message_count, 0);
+    }
+
     #[cfg(all(feature = "label", feature = "button"))]
     #[test]
     fn native_window_builder_projects_typed_view_into_draw_plan() {
@@ -11597,7 +12154,7 @@ mod tests {
             .ui_command_view(crate::button("Save").id(crate::WidgetId::new(41)));
         let static_runtime = static_builder
             .native_view_input_runtime()
-            .backend_runtime()
+            .into_backend_runtime()
             .expect("static typed View should expose a backend runtime");
         assert_eq!(
             static_runtime.resource_policy,
@@ -11620,7 +12177,7 @@ mod tests {
         );
         let live_runtime = live_builder
             .native_view_input_runtime()
-            .backend_runtime()
+            .into_backend_runtime()
             .expect("stateful View should expose a backend runtime");
         assert_eq!(live_runtime.hit_target_count(), 1);
         assert!(live_runtime.live_view.is_some());
@@ -12238,6 +12795,39 @@ mod tests {
                 )
             })
         }));
+    }
+
+    #[cfg(feature = "canvas")]
+    #[test]
+    fn frame_rebuild_preserves_canvas_drag_until_the_view_is_suspended() {
+        let wake = UiInvalidationHandle::new();
+        let mut runtime = native_window("Canvas capture lifetime")
+            .size(240, 120)
+            .release_view_when_hidden()
+            .invalidation_handle(wake.clone())
+            .stateful_view(
+                (),
+                |_| {
+                    crate::canvas(crate::ZsCanvasScene::new())
+                        .height(crate::Dp::new(48.0))
+                        .on_canvas_pointer(|_| ())
+                },
+                |_, (), _| {},
+            )
+            .native_view_input_runtime();
+        let start = Point { x: 12, y: 12 };
+        let pressed = runtime.dispatch_pointer_down(start, false);
+        assert!(pressed.canvas_pointer_drag_active);
+        assert!(wake.request_rebuild());
+        let frame = runtime.refresh_invalidated_frame().unwrap();
+        assert!(frame.canvas_pointer_drag_active);
+        assert_eq!(frame.canvas_pointer_button, Some(ZsPointerButton::Primary));
+        assert!(runtime.suspend_view_when_hidden());
+        assert!(runtime.resume_view_when_visible().is_some());
+        let moved = runtime.dispatch_pointer_move(start);
+        assert!(!moved.canvas_pointer_drag_active);
+        assert_eq!(moved.canvas_pointer_event_count, 0);
+        assert_eq!(runtime.dispatch_pointer_up(start).message_count, 0);
     }
 
     #[cfg(feature = "canvas")]
@@ -16326,7 +16916,7 @@ mod tests {
         windows,
         feature = "label",
         feature = "text-input-core",
-        feature = "windows-win32"
+        feature = "windows-host"
     ))]
     #[test]
     fn native_runtime_installs_windows_system_text_measurements_before_paint() {
@@ -16487,6 +17077,23 @@ mod tests {
             options.native_view_inputs,
             vec![NativeViewSmokeInput::Drag { start, end }]
         );
+    }
+
+    #[test]
+    fn native_proof_counts_only_clicks_with_no_handled_pointer_event_as_misses() {
+        let point = Point { x: 1, y: 1 };
+        let inputs = [
+            NativeViewSmokeInput::Click(point),
+            NativeViewSmokeInput::ClickWidget(crate::WidgetId::new(2)),
+            NativeViewSmokeInput::Click(point),
+        ];
+        let mut dispatches = [(); 6].map(|_| NativeViewInputDispatchReport::default());
+        dispatches[0].handled = true;
+        dispatches[3].handled = true;
+        let mut report = NativeWindowSmokeRunReport::empty(NativeWindowSmokeRunOptions::quick());
+        record_native_view_input_reports(&mut report, &inputs, &dispatches, "test");
+        assert_eq!(report.native_view_click_count, 3);
+        assert_eq!(report.native_view_unhandled_click_count, 1);
     }
 
     #[test]

@@ -21,8 +21,7 @@ impl DesktopRuntimeBackend for Backend {
         crate::macos_appkit_services::run_macos_appkit_native_window_event_loop(
             &request.windows,
             &request.trays,
-            &request.draw_plans,
-            &request.view_runtimes,
+            super::DesktopLaunchViews::new(request.draw_plans, request.view_runtimes),
             None,
             None,
             &[],
@@ -44,11 +43,11 @@ impl DesktopRuntimeBackend for Backend {
             .iter()
             .cloned()
             .collect::<Vec<_>>();
+        let (request, views) = request.into_native_launch();
         let run = crate::macos_appkit_services::run_macos_appkit_native_window_event_loop(
             &request.windows,
             &status_items,
-            &request.draw_plans,
-            std::slice::from_ref(&request.view_runtime),
+            views,
             Some(request.options.auto_close_after_ms),
             request
                 .options
@@ -123,6 +122,11 @@ impl DesktopRuntimeBackend for Backend {
         sample_point: &'static str,
     ) -> Option<crate::NativeProofProcessMemoryEvidence> {
         super::process_memory::capture_macos(sample_point)
+    }
+
+    #[cfg(feature = "text-input-core")]
+    fn editor_clipboard() -> impl crate::ClipboardService {
+        crate::macos_appkit_services::AppKitEditorClipboard
     }
 
     #[cfg(feature = "clipboard")]

@@ -15,6 +15,14 @@ UI 文档只保存视觉结构。Rust 应用继续持有 `State` 和 `Msg`，并
 组件必须先成为可复用的 ZSUI 组件与 Cargo feature，再进入 schema；不能为了 Viewer
 预览而反向定义框架组件。
 
+下一代设计输入、组件配方及其与 v1 文档的兼容方案见 [Design IR v1 升级提案](design-ir.md)。
+
+v1 的标准和主按钮可包含一个装饰子树。用 stack、grid、border、text 和 icon 排列内容，按钮拥有可访问名称和唯一的点击动作。`pressed_scale` 接受 0.001 至 1 的数值，按下时以按钮中心缩放绘制内容。布局、命中和焦点边界保持原尺寸。[保存卡片](../examples/ui-documents/save-card.json)
+
+TextBox 的 `properties.corner_radius` 接受 0 至 4096 DP 的数值或 number 绑定，`layout.padding` 决定编辑区内边距。`theme_tokens.border` 指定普通边框，`focus_border` 指定键盘焦点边框。List 的 `theme_tokens.selection_border` 在所选行内容上方绘制轮廓，随稳定行 ID 对应的选择值移动。`focus_border` 和 `selection_border` 使用框架内置的语义颜色名，例如 `accent`、`border` 或 `text.secondary`。
+
+直接列表项声明 `accessibility.role: "list_item"` 时，由 stack、grid、border、text、icon 组成且仅承担装饰的子树共用一行的点击、键盘和无障碍目标。显式可访问名称优先，也可由行内文字生成。上下方向键会把下一行滚入视口，并按其稳定 ID 选中。行内独立按钮、输入框或具有显式语义的子节点保留自己的交互和可访问目标。[条目备注](../examples/ui-documents/entry-notes.json)
+
 发布应用只使用按文档实际组件裁剪的 `ui-document-runtime` 或预编译嵌入结果。
 `ui-viewer` 的文件监听、开发诊断、全组件覆盖与截图能力属于独立工具产物。正式应用
 和 Viewer 的二进制、内存与进程数通过独立性能档位验收，详见

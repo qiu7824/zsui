@@ -115,7 +115,7 @@ impl UiRect {
     }
 }
 
-#[cfg(all(windows, any(feature = "windows-win32", feature = "windows-gdi")))]
+#[cfg(all(windows, any(feature = "windows-host", feature = "windows-gdi")))]
 impl From<windows_sys::Win32::Foundation::RECT> for UiRect {
     fn from(value: windows_sys::Win32::Foundation::RECT) -> Self {
         Self {
@@ -127,14 +127,14 @@ impl From<windows_sys::Win32::Foundation::RECT> for UiRect {
     }
 }
 
-#[cfg(all(windows, any(feature = "windows-win32", feature = "windows-gdi")))]
+#[cfg(all(windows, any(feature = "windows-host", feature = "windows-gdi")))]
 impl From<&windows_sys::Win32::Foundation::RECT> for UiRect {
     fn from(value: &windows_sys::Win32::Foundation::RECT) -> Self {
         Self::from(*value)
     }
 }
 
-#[cfg(all(windows, any(feature = "windows-win32", feature = "windows-gdi")))]
+#[cfg(all(windows, any(feature = "windows-host", feature = "windows-gdi")))]
 impl From<UiRect> for windows_sys::Win32::Foundation::RECT {
     fn from(value: UiRect) -> Self {
         Self {

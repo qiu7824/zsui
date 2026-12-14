@@ -435,10 +435,9 @@ fn split_child_bounds<Msg>(
                 |style| style.width,
                 |style| style.min_width,
                 dpi,
-                false,
                 typography_scale,
                 text_measurements,
-                bounds.height,
+                None,
             );
             let offsets = justified_axis_offsets(bounds.width, gap, &widths, justify);
             widths
@@ -551,11 +550,11 @@ fn split_grid_child_bounds<Msg>(
     typography_scale: f32,
     text_measurements: &ViewTextMeasurements,
 ) -> Vec<Rect> {
-    let column_minimums = grid_track_minimums(
-        columns.len(),
+    let column_minimums = grid_column_minimums(
+        columns,
         placements,
         children,
-        false,
+        column_gap,
         dpi,
         typography_scale,
         text_measurements,
@@ -630,61 +629,99 @@ pub fn items_repeater_viewport(
 }
 
 #[cfg(feature = "grid")]
-fn grid_track_minimums<Msg>(
-    track_count: usize,
+fn grid_column_minimums<Msg>(
+    columns: &[ZsGridTrack],
     placements: &[ZsGridPlacement],
     children: &[ViewNode<Msg>],
-    vertical: bool,
+    gap: i32,
     dpi: Dpi,
     typography_scale: f32,
     text_measurements: &ViewTextMeasurements,
 ) -> Vec<i32> {
-    let mut minimums = vec![0; track_count];
-    for (placement, child) in placements.iter().zip(children) {
-        let (track, span) = if vertical {
-            (placement.row, placement.row_span.get())
-        } else {
-            (placement.column, placement.column_span.get())
-        };
-        if span != 1 || track >= track_count {
+    let mut widths = columns
+        .iter()
+        .map(|track| match track {
+            ZsGridTrack::Fixed(size) => size.to_px(dpi).round_i32().max(0),
+            ZsGridTrack::Fraction(_) => 0,
+        })
+        .collect::<Vec<_>>();
+    grow_grid_columns(
+        columns,
+        placements,
+        children,
+        gap,
+        dpi,
+        typography_scale,
+        text_measurements,
+        WidthMeasurement::Minimum,
+        &mut widths,
+    );
+    widths
+}
+
+#[cfg(feature = "grid")]
+fn grow_grid_columns<Msg>(
+    columns: &[ZsGridTrack],
+    placements: &[ZsGridPlacement],
+    children: &[ViewNode<Msg>],
+    gap: i32,
+    dpi: Dpi,
+    scale: f32,
+    text: &ViewTextMeasurements,
+    mode: WidthMeasurement,
+    widths: &mut [i32],
+) {
+    let mut spans = Vec::new();
+    for (p, child) in placements.iter().zip(children) {
+        if mode == WidthMeasurement::Preferred && child.style.width.is_some() {
+            // Its explicit width already contributes to the hard floor.
             continue;
         }
-        let (fixed, minimum) = if vertical {
-            (child.style.height, child.style.min_height)
+        let start = p.column;
+        if start >= columns.len() {
+            continue;
+        }
+        let len = usize::from(p.column_span.get()).min(columns.len() - start);
+        let needed = intrinsic_width_px(child, dpi, scale, text, mode);
+        if len == 1 {
+            // An explicit fixed track only grows to honor a hard minimum.
+            if mode == WidthMeasurement::Minimum
+                || matches!(columns[start], ZsGridTrack::Fraction(_))
+            {
+                widths[start] = widths[start].max(needed);
+            }
         } else {
-            (child.style.width, child.style.min_width)
-        };
-        let fixed = fixed
-            .map(|value| {
-                if vertical {
-                    child.native_height_px(value, dpi, typography_scale)
-                } else {
-                    value.to_px(dpi).round_i32().max(0)
-                }
-            })
-            .unwrap_or(0);
-        let minimum = minimum
-            .map(|value| {
-                if vertical {
-                    child.native_height_px(value, dpi, typography_scale)
-                } else {
-                    value.to_px(dpi).round_i32().max(0)
-                }
-            })
-            .unwrap_or(0);
-        let intrinsic = if vertical {
-            intrinsic_min_height_px(child, 0, dpi, typography_scale, text_measurements)
-        } else {
-            intrinsic_min_width_px(child, dpi, typography_scale, text_measurements)
-        };
-        minimums[track] = minimums[track].max(
-            fixed
-                .max(minimum)
-                .max(intrinsic)
-                .min(child.axis_limit(vertical, dpi)),
-        );
+            spans.push((len, start, needed));
+        }
     }
-    minimums
+    // Resolve narrower spans first and make sizing independent of paint order.
+    spans.sort_unstable();
+    for (len, start, needed) in spans {
+        let end = start + len;
+        let used = widths[start..end]
+            .iter()
+            .copied()
+            .fold(gap.saturating_mul((len - 1) as i32), i32::saturating_add);
+        let deficit = needed.saturating_sub(used);
+        if deficit <= 0 {
+            continue;
+        }
+        let tracks = &columns[start..end];
+        let span = &mut widths[start..end];
+        if tracks
+            .iter()
+            .any(|track| matches!(track, ZsGridTrack::Fraction(_)))
+        {
+            let sized = allocate_grid_track_lengths(needed, gap, tracks, span, dpi);
+            span.copy_from_slice(&sized);
+        } else if mode == WidthMeasurement::Minimum {
+            let share = deficit / len as i32;
+            let remainder = (deficit % len as i32) as usize;
+            for (index, width) in span.iter_mut().enumerate() {
+                *width = width.saturating_add(share + i32::from(index < remainder));
+            }
+        }
+    }
 }
 
 #[cfg(feature = "grid")]
@@ -713,7 +750,15 @@ fn grid_row_minimums_for_columns<Msg>(
         };
         let child_height = measured_height_px(
             child,
-            child_width,
+            constrained_child_axis_length(
+                child_width,
+                child,
+                dpi,
+                false,
+                typography_scale,
+                text_measurements,
+                0,
+            ),
             dpi,
             typography_scale,
             text_measurements,
@@ -771,11 +816,11 @@ fn grid_intrinsic_height_px<Msg>(
     if rows.is_empty() || columns.is_empty() {
         return 0;
     }
-    let column_minimums = grid_track_minimums(
-        columns.len(),
+    let column_minimums = grid_column_minimums(
+        columns,
         placements,
         children,
-        false,
+        column_gap,
         dpi,
         typography_scale,
         text_measurements,
@@ -1076,25 +1121,10 @@ fn split_column_child_bounds<Msg>(
     typography_scale: f32,
     text_measurements: &ViewTextMeasurements,
 ) -> Vec<Rect> {
-    let heights = allocate_axis_lengths(
-        bounds.height,
-        gap,
-        children,
-        |style| style.height,
-        |style| style.min_height,
-        dpi,
-        true,
-        typography_scale,
-        text_measurements,
-        bounds.width,
-    );
-    let offsets = justified_axis_offsets(bounds.height, gap, &heights, justify);
-    heights
-        .into_iter()
-        .zip(offsets)
-        .zip(children)
-        .map(|((height, offset), child)| {
-            let width = cross_axis_length(
+    let widths = children
+        .iter()
+        .map(|child| {
+            cross_axis_length(
                 bounds.width,
                 child,
                 align,
@@ -1102,8 +1132,27 @@ fn split_column_child_bounds<Msg>(
                 false,
                 typography_scale,
                 text_measurements,
-                height,
-            );
+                0,
+            )
+        })
+        .collect::<Vec<_>>();
+    let heights = allocate_axis_lengths(
+        bounds.height,
+        gap,
+        children,
+        |style| style.height,
+        |style| style.min_height,
+        dpi,
+        typography_scale,
+        text_measurements,
+        Some(&widths),
+    );
+    let offsets = justified_axis_offsets(bounds.height, gap, &heights, justify);
+    heights
+        .into_iter()
+        .zip(offsets)
+        .zip(widths)
+        .map(|((height, offset), width)| {
             let rect = Rect {
                 x: bounds
                     .x
@@ -1240,11 +1289,11 @@ fn allocate_axis_lengths<Msg>(
     fixed: impl Fn(&ViewStyle) -> Option<Dp>,
     minimum: impl Fn(&ViewStyle) -> Option<Dp>,
     dpi: Dpi,
-    vertical: bool,
     typography_scale: f32,
     text_measurements: &ViewTextMeasurements,
-    cross_available: i32,
+    column_widths: Option<&[i32]>,
 ) -> Vec<i32> {
+    let vertical = column_widths.is_some();
     let total = total.max(0);
     let total_gap = gap
         .saturating_mul(children.len().saturating_sub(1) as i32)
@@ -1265,7 +1314,7 @@ fn allocate_axis_lengths<Msg>(
         .collect::<Vec<_>>();
     let mut minimums = Vec::with_capacity(children.len());
     let mut preferreds = Vec::with_capacity(children.len());
-    for child in children {
+    for (index, child) in children.iter().enumerate() {
         let declared = minimum(&child.style)
             .map(|value| {
                 if vertical {
@@ -1275,12 +1324,12 @@ fn allocate_axis_lengths<Msg>(
                 }
             })
             .unwrap_or(0);
-        let (intrinsic_minimum, intrinsic_preferred) = if vertical {
+        let (intrinsic_minimum, intrinsic_preferred) = if let Some(widths) = column_widths {
             // Heights keep a single hard measurement: line boxes and native
             // control heights never compress along the main axis.
             let height = intrinsic_min_height_px(
                 child,
-                cross_available,
+                widths[index],
                 dpi,
                 typography_scale,
                 text_measurements,
@@ -1297,9 +1346,7 @@ fn allocate_axis_lengths<Msg>(
         minimums.push(floor);
         preferreds.push(declared.max(intrinsic_preferred).max(floor).min(limit));
     }
-    // Non-fixed children request their preferred (natural) length. Only
-    // ellipsizable no-wrap text reports a preferred width above its floor, so
-    // existing layouts keep their previous base lengths.
+    // Labels and editor hints may prefer more space than their hard floor.
     let mut lengths = requested
         .iter()
         .zip(&preferreds)
@@ -1356,15 +1403,30 @@ fn allocate_axis_lengths<Msg>(
         .filter(|(i, request)| request.is_none() && children[*i].style.flex > f32::EPSILON)
         .map(|(i, _)| i)
         .collect();
+    // With no explicit flex allocation, share unused row width between
+    // unconstrained text fields. Never grow the controls vertically.
+    let auto_editors = !vertical && flexible.is_empty();
+    if auto_editors {
+        flexible.extend(children.iter().enumerate().filter_map(|(i, child)| {
+            (requested[i].is_none() && fills_editor_width(child)).then_some(i)
+        }));
+    }
+    let flex_weight = |i: usize| {
+        if auto_editors {
+            1.0
+        } else {
+            children[i].style.flex
+        }
+    };
     while remaining > 0 && !flexible.is_empty() {
-        let weight: f32 = flexible.iter().map(|&i| children[i].style.flex).sum();
+        let weight: f32 = flexible.iter().map(|&i| flex_weight(i)).sum();
         let mut assigned = 0;
         let mut consumed = 0;
         for (position, &i) in flexible.iter().enumerate() {
             let share = if position + 1 == flexible.len() {
                 remaining - assigned
             } else {
-                ((remaining as f32 * children[i].style.flex / weight).floor() as i32)
+                ((remaining as f32 * flex_weight(i) / weight).floor() as i32)
                     .clamp(0, remaining - assigned)
             };
             assigned += share;
@@ -1378,6 +1440,18 @@ fn allocate_axis_lengths<Msg>(
         }
     }
     lengths
+}
+
+/// An editor's minimum is a floor for constrained layouts, not a preferred
+/// reading width. Typing must not change geometry or move adjacent controls.
+fn fills_editor_width<Msg>(node: &ViewNode<Msg>) -> bool {
+    match node.kind {
+        #[cfg(feature = "textbox")]
+        ViewNodeKind::Textbox { .. } => true,
+        #[cfg(feature = "password-box")]
+        ViewNodeKind::PasswordBox { .. } => true,
+        _ => false,
+    }
 }
 
 fn cross_axis_length<Msg>(
@@ -1448,7 +1522,11 @@ fn cross_axis_length<Msg>(
     // as a Canvas or image preview inside a padded boxed-list row, fills the
     // cell rather than shrinking to twice its padding.
     let padding = child.padding_extent_px(dpi, vertical);
-    let stretches_cross_axis = owns_cross_axis(child) || text_stretches_width;
+    let compact = child.style.flex <= f32::EPSILON
+        && minimum > padding
+        && !(owns_cross_axis(child)
+            || text_stretches_width
+            || (!vertical && fills_editor_width(child)));
     fixed
         .map(|value| {
             if vertical {
@@ -1460,22 +1538,13 @@ fn cross_axis_length<Msg>(
         })
         .unwrap_or_else(|| match align {
             ViewAlign::Stretch => available.max(minimum),
-            // Aligned children keep their preferred width while the cross axis
-            // has room; shrinkable (ellipsizable) content clips toward its
-            // floor inside a narrower cell instead of spilling over the edge.
-            // For non-shrinkable children preferred == minimum, which
-            // preserves the previous hard-minimum result.
-            ViewAlign::Start | ViewAlign::Center | ViewAlign::End => {
+            ViewAlign::Auto if !compact => available.max(minimum),
+            // Auto-sized controls follow the same fit-content rule as
+            // explicitly aligned controls. An ellipsis floor is only needed
+            // when the available cell cannot accommodate the preferred width.
+            ViewAlign::Auto | ViewAlign::Start | ViewAlign::Center | ViewAlign::End => {
                 preferred.min(available.max(minimum))
             }
-            ViewAlign::Auto
-                if child.style.flex <= f32::EPSILON
-                    && minimum > padding
-                    && !stretches_cross_axis =>
-            {
-                minimum
-            }
-            ViewAlign::Auto => available.max(minimum),
         })
         .min(child.axis_limit(vertical, dpi))
 }
@@ -1559,6 +1628,22 @@ fn intrinsic_width_px<Msg>(
     text_measurements: &ViewTextMeasurements,
     measurement: WidthMeasurement,
 ) -> i32 {
+    node.measure_memo(
+        IntrinsicQuery::Width(measurement),
+        dpi,
+        typography_scale,
+        text_measurements,
+        || intrinsic_width_uncached(node, dpi, typography_scale, text_measurements, measurement),
+    )
+}
+
+fn intrinsic_width_uncached<Msg>(
+    node: &ViewNode<Msg>,
+    dpi: Dpi,
+    typography_scale: f32,
+    text_measurements: &ViewTextMeasurements,
+    measurement: WidthMeasurement,
+) -> i32 {
     let scoped = text_measurements.with_font(node.effective_font());
     let text_measurements = &scoped;
     let declared = node
@@ -1572,7 +1657,7 @@ fn intrinsic_width_px<Msg>(
                 .map(|value| value.to_px(dpi).round_i32().max(0))
                 .unwrap_or(0),
         );
-    let padding = node.padding_extent_px(dpi, false);
+    let padding = node.intrinsic_horizontal_padding_px(dpi);
     let gap = node
         .resolved_gap()
         .map(|value| value.to_px(dpi).round_i32().max(0))
@@ -1597,13 +1682,45 @@ fn intrinsic_width_px<Msg>(
                 text_measurements,
             ),
         },
+        #[cfg(feature = "textbox")]
+        ViewNodeKind::Textbox {
+            placeholder: Some(hint),
+            multiline: false,
+            ..
+        } if measurement == WidthMeasurement::Preferred && !hint.is_empty() => {
+            let native_padding = if node.resolved_padding().is_none() {
+                let metrics = crate::ZsBaseControlMetrics::current();
+                metrics
+                    .text_input_padding_left
+                    .to_px(dpi)
+                    .round_i32()
+                    .max(0)
+                    .saturating_add(
+                        metrics
+                            .text_input_padding_right
+                            .to_px(dpi)
+                            .round_i32()
+                            .max(0),
+                    )
+            } else {
+                0
+            };
+            measured_text_natural_width_px(
+                hint,
+                SemanticTextStyle::body(),
+                dpi,
+                typography_scale,
+                text_measurements,
+            )
+            .saturating_add(native_padding)
+        }
         #[cfg(feature = "button")]
         ViewNodeKind::Button {
             label,
             presentation: ZsButtonPresentation::Standard | ZsButtonPresentation::Primary,
             enabled,
             ..
-        } => {
+        } if !node.has_button_content() => {
             let mut style = SemanticTextStyle::body();
             style.role = TextRole::Button;
             style.color = if *enabled {
@@ -1647,6 +1764,55 @@ fn intrinsic_width_px<Msg>(
                 .saturating_add(native_padding)
                 .saturating_add(icon_width)
         }
+        #[cfg(feature = "button")]
+        ViewNodeKind::Button {
+            label,
+            presentation:
+                ZsButtonPresentation::Toolbar {
+                    show_label: true, ..
+                },
+            ..
+        } => {
+            let platform = node.resolved_platform_style();
+            let base = crate::ZsBaseControlMetrics::for_platform(platform);
+            let metrics = ZsToolbarMetrics::for_platform(platform);
+            native_label_width_px(label, metrics.label_role, text_measurements)
+                .saturating_add(node.button_art_size_px(dpi))
+                .saturating_add(metrics.content_gap.to_px(dpi).round_i32())
+                .saturating_add(
+                    base.button_padding_left
+                        .to_px(dpi)
+                        .round_i32()
+                        .saturating_mul(2),
+                )
+        }
+        #[cfg(feature = "checkbox")]
+        ViewNodeKind::Checkbox { label, .. } => {
+            let metrics = crate::ZsBaseControlMetrics::current();
+            native_label_width_px(label, crate::TextRole::Body, text_measurements)
+                .saturating_add(metrics.check_indicator_size.to_px(dpi).round_i32())
+                .saturating_add(Dp::new(8.0).to_px(dpi).round_i32())
+        }
+        #[cfg(feature = "radio")]
+        ViewNodeKind::RadioButton { label, .. } => {
+            let metrics = crate::ZsBaseControlMetrics::current();
+            native_label_width_px(label, crate::TextRole::Body, text_measurements)
+                .saturating_add(metrics.radio_indicator_size.to_px(dpi).round_i32())
+                .saturating_add(Dp::new(8.0).to_px(dpi).round_i32())
+        }
+        #[cfg(feature = "toggle-button")]
+        ViewNodeKind::ToggleButton { label, .. } => {
+            let metrics = crate::ZsToggleButtonMetrics::for_platform(
+                crate::ZsToggleButtonPlatformStyle::current(),
+            );
+            native_label_width_px(label, crate::TextRole::Button, text_measurements).saturating_add(
+                metrics
+                    .horizontal_padding
+                    .to_px(dpi)
+                    .round_i32()
+                    .saturating_mul(2),
+            )
+        }
         #[cfg(feature = "icon")]
         ViewNodeKind::Icon { size, .. } => standalone_icon_size_px(node, *size, dpi),
         #[cfg(feature = "badge")]
@@ -1682,6 +1848,64 @@ fn intrinsic_width_px<Msg>(
             })
             .max()
             .unwrap_or(0),
+        #[cfg(feature = "grid")]
+        ViewNodeKind::Grid {
+            columns,
+            column_gap,
+            placements,
+            ..
+        } => {
+            let gap = column_gap
+                .map(|g| g.to_px(dpi).round_i32().max(0))
+                .unwrap_or(gap);
+            let floors = grid_column_minimums(
+                columns,
+                placements,
+                &node.children,
+                gap,
+                dpi,
+                typography_scale,
+                text_measurements,
+            );
+            let mut unit = (0u64, 1u64);
+            if measurement == WidthMeasurement::Preferred {
+                let mut wanted = floors.clone();
+                grow_grid_columns(
+                    columns,
+                    placements,
+                    &node.children,
+                    gap,
+                    dpi,
+                    typography_scale,
+                    text_measurements,
+                    measurement,
+                    &mut wanted,
+                );
+                for ((track, want), floor) in columns.iter().zip(wanted).zip(&floors) {
+                    if let ZsGridTrack::Fraction(w) = track {
+                        let weight = u64::from(w.get());
+                        if want > *floor && (want as u64) * unit.1 > unit.0 * weight {
+                            unit = (want as u64, weight);
+                        }
+                    }
+                }
+            }
+            columns
+                .iter()
+                .zip(floors)
+                .map(|(track, floor)| match track {
+                    ZsGridTrack::Fraction(w) => floor.max(
+                        (unit.0 * u64::from(w.get()))
+                            .div_ceil(unit.1)
+                            .min(i32::MAX as u64) as i32,
+                    ),
+                    ZsGridTrack::Fixed(_) => floor,
+                })
+                .fold(
+                    gap.saturating_mul(columns.len().saturating_sub(1) as i32),
+                    i32::saturating_add,
+                )
+        }
         ViewNodeKind::Spacer => 0,
         _ => node
             .children
@@ -1747,15 +1971,23 @@ fn measured_height_px<Msg>(
     text_measurements: &ViewTextMeasurements,
     measurement: HeightMeasurement,
 ) -> i32 {
-    unbounded_height_px(
-        node,
-        available_width,
+    node.measure_memo(
+        IntrinsicQuery::Height(available_width, measurement),
         dpi,
         typography_scale,
         text_measurements,
-        measurement,
+        || {
+            unbounded_height_px(
+                node,
+                available_width,
+                dpi,
+                typography_scale,
+                text_measurements,
+                measurement,
+            )
+            .min(node.axis_limit(true, dpi))
+        },
     )
-    .min(node.axis_limit(true, dpi))
 }
 
 fn unbounded_height_px<Msg>(
@@ -1781,7 +2013,9 @@ fn unbounded_height_px<Msg>(
         .resolved_gap()
         .map(|value| value.to_px(dpi).round_i32().max(0))
         .unwrap_or(0);
-    let content_width = available_width.saturating_sub(node.padding_extent_px(dpi, false));
+    let content_width = available_width
+        .saturating_sub(node.intrinsic_horizontal_padding_px(dpi))
+        .max(0);
 
     #[cfg(feature = "canvas")]
     if let ViewNodeKind::Canvas {
@@ -1866,10 +2100,9 @@ fn unbounded_height_px<Msg>(
                 |style| style.width,
                 |style| style.min_width,
                 dpi,
-                false,
                 typography_scale,
                 text_measurements,
-                0,
+                None,
             );
             node.children
                 .iter()
@@ -1889,37 +2122,25 @@ fn unbounded_height_px<Msg>(
         }
         ViewNodeKind::Stack {
             direction: ViewStackDirection::Column,
-        } => node
-            .children
-            .iter()
-            .map(|child| {
-                measured_height_px(
-                    child,
-                    content_width,
-                    dpi,
-                    typography_scale,
-                    text_measurements,
-                    measurement,
-                )
-            })
-            .fold(0i32, i32::saturating_add)
-            .saturating_add(gap.saturating_mul(node.children.len().saturating_sub(1) as i32)),
+        } => column_content_height(
+            node,
+            content_width,
+            gap,
+            dpi,
+            typography_scale,
+            text_measurements,
+            measurement,
+        ),
         #[cfg(feature = "list")]
-        ViewNodeKind::List { .. } => node
-            .children
-            .iter()
-            .map(|child| {
-                measured_height_px(
-                    child,
-                    content_width,
-                    dpi,
-                    typography_scale,
-                    text_measurements,
-                    measurement,
-                )
-            })
-            .fold(0i32, i32::saturating_add)
-            .saturating_add(gap.saturating_mul(node.children.len().saturating_sub(1) as i32)),
+        ViewNodeKind::List { .. } => column_content_height(
+            node,
+            content_width,
+            gap,
+            dpi,
+            typography_scale,
+            text_measurements,
+            measurement,
+        ),
         #[cfg(feature = "grid")]
         ViewNodeKind::Grid {
             columns,
@@ -1990,6 +2211,29 @@ fn unbounded_height_px<Msg>(
     declared.max(content.saturating_add(padding))
 }
 
+fn column_content_height<Msg>(
+    node: &ViewNode<Msg>,
+    width: i32,
+    gap: i32,
+    dpi: Dpi,
+    scale: f32,
+    text: &ViewTextMeasurements,
+    measurement: HeightMeasurement,
+) -> i32 {
+    let gaps = gap.saturating_mul(node.children.len().saturating_sub(1) as i32);
+    node.children.iter().fold(gaps, |height, child| {
+        let width = cross_axis_length(width, child, node.style.align, dpi, false, scale, text, 0);
+        height.saturating_add(measured_height_px(
+            child,
+            width,
+            dpi,
+            scale,
+            text,
+            measurement,
+        ))
+    })
+}
+
 #[cfg(feature = "icon")]
 fn standalone_icon_size_px<Msg>(node: &ViewNode<Msg>, size: crate::ZsIconSize, dpi: Dpi) -> i32 {
     node.icon_role
@@ -2017,9 +2261,9 @@ fn standalone_badge_size_px<Msg>(
     )
 }
 
-/// Natural (preferred) width of a text run: the full measured width for
-/// no-wrap text, or the longest unbreakable segment for word-wrapped text.
-#[cfg(any(feature = "button", feature = "label"))]
+/// Preferred width preserves explicit lines when there is room. The wrap
+/// policy contributes a separate minimum when the parent needs to shrink.
+#[cfg(any(feature = "button", feature = "label", feature = "textbox"))]
 fn measured_text_natural_width_px(
     text: &str,
     style: SemanticTextStyle,
@@ -2040,19 +2284,10 @@ fn measured_text_natural_width_px(
                     .max(1.0)
         })
         .unwrap_or(typography_scale);
-    if style.wrap != crate::TextWrap::Word {
-        if let Some(measured) = text_measurements.measure(text, style, 0) {
-            return measured.width.max(0);
-        }
+    if let Some(measured) = text_measurements.measure(text, style, 0) {
+        return measured.width.max(0);
     }
-    let units = if style.wrap == crate::TextWrap::Word {
-        text.lines()
-            .map(estimated_wrapping_segment_units)
-            .max()
-            .unwrap_or(0)
-    } else {
-        crate::widget_render::zs_estimated_text_width_units(text)
-    };
+    let units = crate::widget_render::zs_estimated_text_width_units(text);
     estimated_text_units_px(units, style, dpi, typography_scale)
 }
 
@@ -2081,7 +2316,15 @@ fn measured_text_min_width_px(
                     .max(1.0)
         })
         .unwrap_or(typography_scale);
-    if style.wrap == crate::TextWrap::Word || !style.ellipsis {
+    if style.wrap == crate::TextWrap::Word {
+        let units = text
+            .lines()
+            .map(estimated_wrapping_segment_units)
+            .max()
+            .unwrap_or(0);
+        return estimated_text_units_px(units, style, dpi, typography_scale);
+    }
+    if !style.ellipsis {
         return measured_text_natural_width_px(
             text,
             style,
@@ -2174,7 +2417,7 @@ fn measured_text_min_height_px(
     line_height.saturating_mul(rows)
 }
 
-#[cfg(any(feature = "button", feature = "label"))]
+#[cfg(any(feature = "button", feature = "label", feature = "textbox"))]
 fn estimated_text_units_px(
     units: i32,
     style: SemanticTextStyle,
@@ -2201,7 +2444,7 @@ fn estimated_text_units_px(
     Dp::new(width).to_px(dpi).ceil_i32().max(1)
 }
 
-#[cfg(any(feature = "button", feature = "label"))]
+#[cfg(feature = "label")]
 fn estimated_wrapping_segment_units(line: &str) -> i32 {
     let mut longest = 0i32;
     let mut current_ascii_word = 0i32;
@@ -2215,6 +2458,24 @@ fn estimated_wrapping_segment_units(line: &str) -> i32 {
         }
     }
     longest.max(current_ascii_word)
+}
+
+// Until the host has measured this label, the control builder supplies its
+// platform-specific estimated minimum. Paint and intrinsic layout share the role.
+#[cfg(any(
+    feature = "button",
+    feature = "checkbox",
+    feature = "radio",
+    feature = "toggle-button"
+))]
+fn native_label_width_px(
+    label: &str,
+    role: crate::TextRole,
+    measurements: &ViewTextMeasurements,
+) -> i32 {
+    measurements
+        .measure(label, crate::SemanticTextStyle::for_role(role), 0)
+        .map_or(0, |size| size.width)
 }
 
 #[cfg(feature = "date-picker")]
@@ -2329,7 +2590,7 @@ fn scroll_max_offset_y(bounds: Option<Rect>, content_height: Option<Dp>, dpi: Dp
     Dp::new(((content_px - viewport_px) / scale).max(0.0))
 }
 
-fn color_role_for_token(token: ThemeColorToken) -> ColorRole {
+pub(crate) fn color_role_for_token(token: ThemeColorToken) -> ColorRole {
     match token {
         ThemeColorToken::Surface => ColorRole::Surface,
         ThemeColorToken::SurfaceRaised => ColorRole::SurfaceRaised,
@@ -2513,7 +2774,8 @@ impl ViewTextMeasurements {
 
 fn semantic_text_style_fingerprint(style: crate::SemanticTextStyle) -> u64 {
     let mut fingerprint = style.role as u64;
-    fingerprint = (fingerprint << 8) | style.color as u64;
+    // Ink color can change with selection, emphasis or a theme; it does
+    // not change the shaped line's measured dimensions.
     fingerprint = (fingerprint << 8) | style.weight as u64;
     fingerprint = (fingerprint << 8) | style.horizontal_align as u64;
     fingerprint = (fingerprint << 8) | style.vertical_align as u64;
@@ -3047,5 +3309,280 @@ mod ellipsis_layout_tests {
         let output = measured_layout(&mut view, 400, measurements);
 
         assert!(child_bounds(&output, action).width < 400);
+    }
+
+    #[cfg(feature = "button")]
+    #[test]
+    fn auto_aligned_content_button_uses_its_preferred_width_until_constrained() {
+        let button_id = WidgetId(9400);
+        let caption_id = WidgetId(9401);
+        let style = SemanticTextStyle::for_role(TextRole::Caption);
+        let caption = "保留当前修改";
+        let mut measurements = ViewTextMeasurements::default();
+        measurements.insert(
+            caption,
+            style,
+            0,
+            crate::Size {
+                width: 180,
+                height: 16,
+            },
+        );
+        let mut view = column([button("保存")
+            .id(button_id)
+            .with_button_content(styled_text(caption, style).id(caption_id))
+            .padding(Dp::new(12.0))]);
+        for (available, expected_width) in [(400, 204), (148, 148), (400, 204)] {
+            let output = measured_layout(&mut view, available, measurements.clone());
+            assert_eq!(child_bounds(&output, button_id).width, expected_width);
+            assert_eq!(child_bounds(&output, caption_id).width, expected_width - 24);
+        }
+    }
+
+    #[cfg(feature = "grid")]
+    #[test]
+    fn compact_grid_includes_gaps_fixed_tracks_weights_and_spanning_text() {
+        let style = SemanticTextStyle::body();
+        let mut measured = ViewTextMeasurements::default();
+        for (text, width) in [("两份", 100), ("一份", 80), ("跨列", 250)] {
+            measured.insert(text, style, 0, crate::Size { width, height: 20 });
+        }
+        let grid_id = WidgetId(9600);
+        let first = WidgetId(9601);
+        let last = WidgetId(9602);
+        let make = |span: bool| {
+            let mut cells = vec![
+                ZsGridCell::new(0, 1, text("两份").id(first)),
+                ZsGridCell::new(0, 2, text("一份").id(last)),
+            ];
+            if span {
+                cells.push(ZsGridCell::new(1, 1, text("跨列")).column_span(ZsGridSpan::TWO));
+            }
+            row([grid(
+                [
+                    ZsGridTrack::fixed(Dp::new(40.0)),
+                    ZsGridTrack::fraction(ZsGridFraction::TWO),
+                    ZsGridTrack::FLEX,
+                ],
+                [ZsGridTrack::FLEX, ZsGridTrack::FLEX],
+                cells,
+            )
+            .column_gap(Dp::new(6.0))
+            .id(grid_id)])
+        };
+        let mut view = make(false);
+        let wide = measured_layout(&mut view, 500, measured.clone());
+        assert_eq!(child_bounds(&wide, grid_id).width, 292);
+        assert_eq!(child_bounds(&wide, first).width, 160);
+        assert_eq!(child_bounds(&wide, last).width, 80);
+        let narrow = measured_layout(&mut view, 180, measured.clone());
+        assert_eq!(child_bounds(&narrow, grid_id).width, 180);
+        assert!(child_bounds(&narrow, last).width < 80);
+        let wide = measured_layout(&mut make(true), 500, measured);
+        assert!(child_bounds(&wide, first).width + 6 + child_bounds(&wide, last).width >= 250);
+    }
+
+    #[cfg(feature = "list")]
+    #[test]
+    fn wrapped_list_row_measures_at_the_inset_paint_width() {
+        let mut style = SemanticTextStyle::body();
+        style.wrap = crate::TextWrap::Word;
+        let label = "保留 当前 修改";
+        let row_id = WidgetId(9701);
+        let next = WidgetId(9702);
+        let dpi = Dpi::standard();
+        let inset =
+            crate::ZsuiSpacingTokens::for_platform(crate::ZsBaseControlPlatformStyle::current())
+                .sm
+                .to_px(dpi)
+                .round_i32();
+        let mut measurements = ViewTextMeasurements::default();
+        measurements.insert(
+            label,
+            style,
+            120,
+            crate::Size {
+                width: 120,
+                height: 32,
+            },
+        );
+        measurements.insert(
+            label,
+            style,
+            120 - 2 * inset,
+            crate::Size {
+                width: 120 - 2 * inset,
+                height: 64,
+            },
+        );
+        let mut view = column([
+            list([label], |s| styled_text(s, style).id(row_id)).width(Dp::new(120.0)),
+            text("下一项").id(next),
+        ]);
+        let out = measured_layout(&mut view, 400, measurements);
+        let first = child_bounds(&out, row_id);
+        assert!(first.height >= 64);
+        assert!(child_bounds(&out, next).y >= first.y + first.height);
+    }
+
+    #[cfg(feature = "grid")]
+    #[test]
+    fn spanning_text_reuses_space_in_a_track_already_at_its_hard_floor() {
+        let style = SemanticTextStyle::body();
+        let mut sizes = ViewTextMeasurements::default();
+        sizes.insert(
+            "跨列文字",
+            style,
+            0,
+            crate::Size {
+                width: 250,
+                height: 20,
+            },
+        );
+        let grid_id = WidgetId(9703);
+        let mut view = row([grid(
+            [ZsGridTrack::FLEX; 2],
+            [ZsGridTrack::FLEX; 2],
+            [
+                ZsGridCell::new(0, 0, spacer().min_width(Dp::new(200.0))),
+                ZsGridCell::new(1, 0, text("跨列文字")).column_span(ZsGridSpan::TWO),
+            ],
+        )
+        .id(grid_id)]);
+        assert_eq!(
+            child_bounds(&measured_layout(&mut view, 600, sizes), grid_id).width,
+            250
+        );
+    }
+
+    #[test]
+    fn compact_wrapping_label_prefers_a_full_line_and_wraps_only_under_pressure() {
+        let mut style = SemanticTextStyle::body();
+        style.wrap = crate::TextWrap::Word;
+        let label = "保留 当前 修改";
+        let id = WidgetId(9801);
+        let mut sizes = ViewTextMeasurements::default();
+        for (width, height) in [(0, 20), (180, 20), (80, 48)] {
+            sizes.insert(
+                label,
+                style,
+                width,
+                crate::Size {
+                    width: if width == 0 { 180 } else { width },
+                    height,
+                },
+            );
+        }
+        let mut view = row([styled_text(label, style).id(id)]);
+        for (available, w, h) in [(230, 180, 20), (80, 80, 48)] {
+            let bounds = child_bounds(&measured_layout(&mut view, available, sizes.clone()), id);
+            assert_eq!((bounds.width, bounds.height), (w, h));
+        }
+    }
+
+    #[cfg(feature = "textbox")]
+    #[test]
+    fn automatic_editor_width_follows_the_cell_and_respects_explicit_constraints() {
+        let editor = WidgetId(9819);
+        let field = |value: &str| crate::textbox::<()>(value).id(editor);
+        for value in ["", "ZSU NativeI", "输入中文以后也不改变宽度"] {
+            let mut view = column([field(value)]).padding_xy(Dp::new(20.0), Dp::new(12.0));
+            for dpi in [96, 144, 192] {
+                let window = Rect {
+                    x: 0,
+                    y: 0,
+                    width: 520 * dpi / 96,
+                    height: 360 * dpi / 96,
+                };
+                let out = view.layout(&mut ViewLayoutCx::new(window, Dpi::new(dpi as f32)));
+                let bounds = child_bounds(&out, editor);
+                assert_eq!(bounds.width, 480 * dpi / 96);
+                assert_eq!(
+                    view.interaction_plan()
+                        .hit_target_for_widget(editor)
+                        .unwrap()
+                        .bounds,
+                    bounds
+                );
+            }
+            let mut capped = column([field(value).max_width(Dp::new(180.0))]);
+            let mut fixed = column([field(value).width(Dp::new(152.0))]);
+            let mut hinted = column([field(value).placeholder("hint")]);
+            for (view, expected) in [(&mut capped, 180), (&mut fixed, 152), (&mut hinted, 400)] {
+                let out = measured_layout(view, 400, ViewTextMeasurements::default());
+                assert_eq!(child_bounds(&out, editor).width, expected);
+            }
+            let mut inline = row([field(value), spacer().width(Dp::new(80.0))]).gap(Dp::new(8.0));
+            let out = measured_layout(&mut inline, 400, ViewTextMeasurements::default());
+            assert_eq!(child_bounds(&out, editor).width, 312);
+        }
+    }
+
+    #[cfg(feature = "textbox")]
+    #[test]
+    fn compact_editor_reserves_its_hint_without_resizing_for_the_current_value() {
+        let hint = "填写所选条目的备注";
+        let editor = WidgetId(9820);
+        let mut sizes = ViewTextMeasurements::default();
+        sizes.insert(
+            hint,
+            SemanticTextStyle::body(),
+            0,
+            crate::Size {
+                width: 200,
+                height: 20,
+            },
+        );
+        for value in ["", "已输入的文字"] {
+            let mut view = column([crate::textbox(value)
+                .placeholder(hint)
+                .padding(Dp::new(10.0))
+                .id(editor)])
+            .align(ViewAlign::Start);
+            for (available, expected) in [(400, 220), (150, 150)] {
+                let out = measured_layout(&mut view, available, sizes.clone());
+                assert_eq!(child_bounds(&out, editor).width, expected);
+            }
+        }
+    }
+
+    #[cfg(feature = "grid")]
+    #[test]
+    fn grid_reserves_wrapped_height_at_the_child_width_before_placing_the_next_row() {
+        let caption = WidgetId(9900);
+        let following = WidgetId(9901);
+        let mut style = SemanticTextStyle::body();
+        style.wrap = crate::TextWrap::Word;
+        let mut sizes = ViewTextMeasurements::default();
+        for (width, height) in [(0, 20), (100, 64), (400, 20)] {
+            sizes.insert(
+                "列表 项目说明",
+                style,
+                width,
+                crate::Size {
+                    width: if width == 0 { 180 } else { width },
+                    height,
+                },
+            );
+        }
+        let mut view = grid(
+            [ZsGridTrack::FLEX],
+            [ZsGridTrack::fixed(Dp::new(20.0)), ZsGridTrack::FLEX],
+            [
+                ZsGridCell::new(
+                    0,
+                    0,
+                    styled_text("列表 项目说明", style)
+                        .id(caption)
+                        .width(Dp::new(100.0)),
+                ),
+                ZsGridCell::new(1, 0, text("下一行").id(following)),
+            ],
+        );
+        let out = measured_layout(&mut view, 400, sizes);
+        let first = child_bounds(&out, caption);
+        assert_eq!(first.width, 100);
+        assert!(first.height >= 64);
+        assert!(child_bounds(&out, following).y >= first.y + first.height);
     }
 }

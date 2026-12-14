@@ -870,7 +870,7 @@ mod tests {
         assert_eq!(context.platform_bootstrap.len(), 4);
         assert_eq!(
             context.readiness.default_feature_names,
-            vec!["window", "button", "label"]
+            crate::zsui_default_feature_names()
         );
         assert!(context
             .readiness

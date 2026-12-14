@@ -123,7 +123,7 @@ pub fn render_windows_offscreen(
                 }
                 continue;
             }
-            #[cfg(feature = "custom-icons")]
+            #[cfg(feature = "static-icons")]
             if matches!(command, NativeDrawCommand::VectorIcon(_)) {
                 sources.push("svg-vector");
             }
@@ -149,6 +149,73 @@ pub fn render_windows_offscreen(
 #[cfg(test)]
 mod damage_tests {
     use super::*;
+
+    #[test]
+    fn rounded_editor_borders_keep_all_four_edges_inside_the_clip() {
+        let rect = Rect {
+            x: 7,
+            y: 5,
+            width: 55,
+            height: 34,
+        };
+        let fill = NativeDrawFill::Color(Color::rgb(255, 255, 255));
+        let border = NativeDrawFill::Color(Color::rgb(28, 62, 102));
+        for width in 1..=4 {
+            let outline = if width == 1 {
+                NativeDrawCommand::RoundRect {
+                    rect,
+                    fill,
+                    stroke: Some(border),
+                    radius: 8,
+                }
+            } else {
+                NativeDrawCommand::StyledRoundRect {
+                    rect,
+                    fill,
+                    stroke: border,
+                    radius: 8,
+                    width,
+                }
+            };
+            let draw = |commands: Vec<_>| {
+                render_windows_offscreen(
+                    &NativeDrawPlan::new(commands),
+                    72,
+                    48,
+                    Dpi::standard(),
+                    false,
+                )
+                .unwrap()
+                .rgba
+            };
+            let ordinary = draw(vec![outline.clone()]);
+            let clipped = draw(vec![
+                NativeDrawCommand::PushClip { rect },
+                outline,
+                NativeDrawCommand::PopClip,
+            ]);
+            let pixel = |x: i32, y: i32| {
+                let start = ((y * 72 + x) * 4) as usize;
+                &clipped[start..start + 3]
+            };
+            for offset in 0..width {
+                for (x, y) in [
+                    (rect.x + offset, 22),
+                    (rect.x + rect.width - 1 - offset, 22),
+                    (35, rect.y + offset),
+                    (35, rect.y + rect.height - 1 - offset),
+                ] {
+                    assert_eq!(pixel(x, y), [28, 62, 102], "stroke {width} at {x},{y}");
+                }
+            }
+            assert_eq!(pixel(35, 22), [255; 3]);
+            assert!(
+                ordinary == clipped,
+                "stroke {width} extended outside its bounds"
+            );
+        }
+    }
+
     #[test]
     fn changed_pixels_stay_inside_incremental_damage_for_insert_delete_overlap_and_clip() {
         use crate::render_protocol::{native_draw_plan_damage, NativeDrawPlanDamage};
@@ -214,9 +281,10 @@ mod damage_tests {
                         y: (index / 96) as i32,
                     };
                     assert!(
-                        match damage {
+                        match &damage {
                             NativeDrawPlanDamage::Full => true,
-                            NativeDrawPlanDamage::Area(rect) => rect.contains(point),
+                            NativeDrawPlanDamage::Areas(rects) =>
+                                rects.iter().any(|rect| rect.contains(point)),
                             NativeDrawPlanDamage::Unchanged => false,
                         },
                         "pixel {point:?} escaped {damage:?}"

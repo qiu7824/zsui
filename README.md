@@ -25,7 +25,7 @@ ZSUI 使用真实的系统窗口和平台服务，在窗口内绘制由框架管
 ## 能力概览
 
 - **一份应用代码**：共享状态、消息、布局和组件声明，使用 Win32、AppKit 或 Linux 原生宿主。
-- **按需编译**：控件、系统服务和后端通过 Cargo feature 选择，默认启用 `window`、`button` 和 `label`。
+- **按需编译**。默认启用 `window`、`button`、`label` 和 `clipboard`，可通过 Cargo feature 裁剪。
 - **显式状态与身份**：类型化消息、强类型 ID、受控输入和稳定的组件身份。
 - **平台视觉**：语义主题、系统字体、图标、DPI 和平台组件参数共同决定最终界面。
 - **开发与发布两条路径**：直接编写 Rust View，或使用可校验、可热重载、可嵌入的 UI 文档。
@@ -132,7 +132,9 @@ Windows 原生控件插槽、系统标题栏、透明桌面表面、Shell 菜单
 
 ## Cargo features
 
-默认配置提供窗口、按钮与文本。需要额外控件时按功能启用：
+默认配置提供窗口、按钮、文本和系统剪贴板。普通输入框需要启用 `textbox`。桌面输入框的纯文本复制、剪切和粘贴随编辑功能提供。应用直接读写文本或图像使用 `clipboard`，Windows 文件列表另选 `clipboard-files`。
+
+需要自行选择功能时，可以关闭默认配置并列出所需项。
 
 ```toml
 [dependencies]
@@ -150,13 +152,23 @@ zsui = { version = "0.3.0-alpha.2", default-features = false, features = [
 | 集合 | `list`、`virtual-list`、`paged-list`、`grid-view`、`tree`、`table` |
 | 弹层与反馈 | `dialog`、`flyout`、`menu-flyout`、`context-menu`、`tooltip`、`toast`、`info-bar`、`teaching-tip`、`progress`、`progress-ring` |
 | 组合组件 | `shell`、`document-shell`、`tabs`、`accordion`、`breadcrumb`、`badge`、`calculator` |
-| 媒体 | `image`、`image-preview`、`video` |
+| 媒体和自定义图标 | `image`、`image-preview`、`video`、`static-icons`、`path-icons`、`custom-icons` |
 | 系统与主题 | `clipboard`、`tray`、`hotkey`、`settings`、`style`、`dark-mode`、`localization` |
 | 辅助功能 | `accessibility`、`linux-direct-accessibility` |
 | UI 文档与工具 | `ui-document`、`ui-document-runtime`、`ui-viewer` |
 | 汇总配置 | `all-widgets`、`full` |
 
-`window` 通过目标平台依赖选择默认桌面宿主。Linux 默认使用 `linux-direct`；
+`window` 通过目标平台依赖选择默认桌面宿主。Windows 默认使用系统 DirectWrite。
+要保留 Rust 文字渲染，可显式添加 `windows-rust-text`。Windows 专用程序也可以关闭
+默认功能，组合 `windows-host,windows-rust-text`，只编译 Rust 文字后端及 GDI 后备路径。
+详见[文字后端](docs/text-rendering.md#windows-paths)。
+
+固定的单色图标可在构建期用 `zsui-iconc` 生成多档蒙版，运行时只启用
+[`static-icons`](docs/native-icons.md#precompiled-application-icons)。需要动态 SVG 时保留
+`custom-icons`。托盘程序可以选择 `.release_view_when_hidden()`，用
+[`ImageFrameCache`](docs/image-preview.md#decoded-image-cache) 控制已解码图片的总字节数。
+
+Linux 默认使用 `linux-direct`。
 选择 GTK4 或 `linux-direct-lite` 时，关闭默认 features 并显式选择后端，避免同时
 带入默认 Linux 渲染栈。`linux-direct-lite` 使用 tiny-skia 和框架的 Rust 文字引擎。
 
@@ -169,7 +181,7 @@ Cargo features 在依赖图中取并集，`full` 会开启广泛的控件、后�
 
 | 平台 | 原生宿主与绘制 | 系统集成 |
 | --- | --- | --- |
-| Windows | Win32 窗口、缓冲 GDI/GDI+ 绘制，默认使用 Rust 文字引擎 | IME、UI Automation、剪贴板、文件面板、菜单、托盘 |
+| Windows | Win32 窗口、缓冲 GDI/GDI+ 绘制，默认 DirectWrite，可选 Rust 文字引擎 | IME、UI Automation、剪贴板、文件面板、菜单、托盘 |
 | macOS | NSApplication/NSWindow、AppKit/Core Graphics、Core Text | NSTextInputClient、NSAccessibility、剪贴板、文件面板、菜单、NSStatusItem |
 | Linux | 默认 Wayland/X11 + Softbuffer + Cairo/Pango；可选 tiny-skia 或 GTK4 宿主 | IME、剪贴板、XDG portal、菜单；AT-SPI 由所选辅助功能桥接提供 |
 | Android | 宿主、生命周期与 FFI 契约 | Activity 运行实现和真机验证仍待完成 |

@@ -87,8 +87,8 @@ Already reusable at code level:
 - `PlatformHost` scaffold and minimal `NativeWindowHost`.
 - One-line desktop entry:
   `zsui::native_window("Example").size(900, 620).run()?`.
-- Feature-gated build shape: default features are `window`, `button` and
-  `label`; optional dependency features include `clipboard`, `image`,
+- The default features are `window`, `button`, `label` and `clipboard`.
+  Additional dependency features include `image`,
   `calculator`, `desktop-winit` and `windows-gdi`; advanced widgets are opt-in. Cargo
   features are unified across the dependency graph, so larger widget/backend
   families should move toward split crates or modules as they stabilize.

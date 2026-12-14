@@ -163,12 +163,9 @@ impl<Msg> BaselineViewNode<Msg> {
 #[test]
 fn ordinary_nodes_account_for_inline_and_indirect_allocations() {
     fn measure(name: &str, build: impl Fn() -> ViewNode<()>) -> serde_json::Value {
-        let (current, current_allocation) =
-            crate::rust_text_renderer::allocation_tests::measure_retained(&build);
+        let (current, current_allocation) = crate::test_allocations::measure_retained(&build);
         let (baseline, baseline_allocation) =
-            crate::rust_text_renderer::allocation_tests::measure_retained(|| {
-                BaselineViewNode::from_node(build())
-            });
+            crate::test_allocations::measure_retained(|| BaselineViewNode::from_node(build()));
         assert!(
             current_allocation.retained_bytes < baseline_allocation.retained_bytes,
             "{name}: current={}, baseline={}",

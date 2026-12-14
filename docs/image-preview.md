@@ -24,6 +24,30 @@ the semantic `Image` constructor used by ordinary View code; `image_preview`
 adds the application-owned asynchronous PNG decode snapshot without creating a
 second renderer or component tree.
 
+## Decoded image cache
+
+Use `stable::ImageFrameCache` with `image-preview` for lists of avatars or
+thumbnails. Keep the cache in application state across rebuilds. Decode on
+demand in the worker that owns the cache.
+
+```rust
+use zsui::stable::{ImageFrame, ImageFrameCache};
+
+let mut frames = ImageFrameCache::new(8 * 1024 * 1024, 256);
+let frame = frames.get_or_try_insert_with((id, revision), || {
+    ImageFrame::from_png(id, png_bytes, 512 * 1024)
+})?;
+```
+
+The example limits a single decode to 512 KiB. Total retained pixels are
+limited to 8 MiB and 256 entries, evicting the least recently used first.
+A larger successful decode can still be displayed without entering the cache.
+`set_byte_budget` trims immediately and `clear` releases the cache's references.
+The low-level `image` feature exposes `ZsImageFrameCache` for `ZsImageFrame`.
+Views can keep displaying shared frames after eviction. Compressed files,
+shared buffers held elsewhere and allocator overhead have separate lifetimes.
+Services that only need PNG bytes can read the encoded file directly.
+
 ## Frame lifecycle
 
 - PNG parsing and pixel conversion run on one owned decoder thread.

@@ -519,7 +519,7 @@ fn native_windows_integration_target_proof() {
             .collect();
         let routes: Vec<_> = builders
             .iter()
-            .map(|b| windows_win32_view_input_route(&b.native_view_input_runtime()))
+            .map(|b| windows_win32_view_input_route(b.native_view_input_runtime()))
             .collect();
         let windows =
             create_owned_windows_for_specs_with_routes(&specs, &plans, &routes, &[None, None])

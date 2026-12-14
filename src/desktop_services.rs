@@ -913,8 +913,9 @@ pub trait ClipboardService {
     fn write_clipboard(&mut self, data: &ClipboardData) -> ZsuiResult<()>;
 }
 
-/// Target-dispatched system text clipboard used by shared desktop controls.
-/// The optional `clipboard` feature must be enabled explicitly.
+/// Target-dispatched system clipboard for application text and images.
+/// The `clipboard` feature is enabled by default. Select it explicitly when
+/// disabling Cargo defaults and using this service.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct NativeClipboardService;
 
@@ -1261,7 +1262,7 @@ mod tests {
     }
 
     #[cfg(not(any(
-        all(windows, feature = "windows-win32"),
+        all(windows, feature = "windows-host"),
         all(target_os = "macos", feature = "macos-appkit"),
         all(
             target_os = "linux",

@@ -6,17 +6,34 @@
 //! is required.
 
 pub mod appearance;
-#[cfg(feature = "custom-icons")]
+#[cfg(feature = "static-icons")]
 pub mod icon_asset;
 /// Semver-stable application-authoring surface for the ZSUI 0.2 release line.
 pub mod stable;
+#[cfg(all(
+    test,
+    any(
+        feature = "rust-text",
+        all(feature = "label", feature = "tooltip", feature = "accessibility"),
+        all(
+            windows,
+            feature = "windows-host",
+            feature = "native-smoke",
+            feature = "textbox",
+            feature = "label"
+        )
+    )
+))]
+mod test_allocations;
 pub use appearance::{
     AppTheme, Appearance, ControlDensity, ControlState, ControlStyle, FocusAppearance, FontSpec,
     StateStyles, TabAppearance,
 };
-#[cfg(feature = "custom-icons")]
-pub use icon_asset::{IconAsset, IconAssetId, IconPathSegment, IconSource, NativeDrawVectorIcon};
-pub use view::{memoized, ViewWorkStats};
+#[cfg(feature = "path-icons")]
+pub use icon_asset::IconPathSegment;
+#[cfg(feature = "static-icons")]
+pub use icon_asset::{IconAsset, IconAssetId, IconSource, NativeDrawVectorIcon};
+pub use view::{memoized, memoized_by, ViewWorkStats};
 
 pub mod platform_palette;
 #[cfg(feature = "windows-shell")]
@@ -136,6 +153,10 @@ pub mod host_protocol;
 pub mod hotkey;
 #[doc(hidden)]
 pub mod icon;
+#[cfg(feature = "image")]
+mod image_cache;
+#[cfg(feature = "image")]
+pub use image_cache::ZsImageFrameCache;
 #[cfg(feature = "image-preview")]
 #[doc(hidden)]
 pub mod image_preview;
@@ -213,7 +234,21 @@ mod native_accessibility;
 pub mod native_adapter_manifest;
 #[cfg(any(
     test,
-    feature = "clipboard",
+    all(
+        feature = "clipboard",
+        any(
+            windows,
+            target_os = "macos",
+            all(target_os = "linux", not(target_env = "ohos"))
+        )
+    ),
+    all(windows, feature = "windows-host", feature = "text-input-core"),
+    all(
+        target_os = "linux",
+        not(target_env = "ohos"),
+        feature = "linux-direct-host",
+        feature = "text-input-core"
+    ),
     all(target_os = "macos", feature = "macos-appkit"),
     all(target_os = "linux", not(target_env = "ohos"), feature = "linux-gtk")
 ))]
@@ -230,7 +265,7 @@ mod native_clipboard;
 mod native_draw_support;
 #[cfg(any(
     test,
-    all(windows, feature = "windows-win32"),
+    all(windows, feature = "windows-host"),
     all(target_os = "macos", feature = "macos-appkit"),
     all(
         target_os = "linux",
@@ -250,7 +285,7 @@ pub mod native_icons;
 mod native_input_visuals;
 #[cfg(any(
     test,
-    all(windows, feature = "windows-win32"),
+    all(windows, feature = "windows-host"),
     all(target_os = "macos", feature = "macos-appkit"),
     all(target_os = "linux", not(target_env = "ohos"), feature = "linux-gtk")
 ))]
@@ -391,33 +426,33 @@ pub mod windows_gdi_renderer;
     windows,
     feature = "accessibility",
     feature = "menu-flyout",
-    feature = "windows-win32"
+    feature = "windows-host"
 ))]
 mod windows_menu_uia;
 #[cfg(all(windows, feature = "windows-rust-text"))]
 #[path = "platform/windows/text/rust_renderer.rs"]
 mod windows_rust_text;
-#[cfg(all(windows, feature = "accessibility", feature = "windows-win32"))]
+#[cfg(all(windows, feature = "accessibility", feature = "windows-host"))]
 mod windows_semantic_uia;
 #[cfg(all(
     windows,
     feature = "accessibility",
     feature = "tabs",
-    feature = "windows-win32"
+    feature = "windows-host"
 ))]
 mod windows_tab_uia;
 #[cfg(all(
     windows,
     feature = "accessibility",
     feature = "text-input-core",
-    feature = "windows-win32"
+    feature = "windows-host"
 ))]
 mod windows_uia;
-#[cfg(all(windows, feature = "windows-win32"))]
+#[cfg(all(windows, feature = "windows-host"))]
 #[path = "platform/windows/mod.rs"]
 #[doc(hidden)]
 pub mod windows_win32_host;
-#[cfg(all(windows, feature = "windows-win32", feature = "document-shell"))]
+#[cfg(all(windows, feature = "windows-host", feature = "document-shell"))]
 #[path = "platform/windows/text/edit_host.rs"]
 #[doc(hidden)]
 pub mod windows_win32_text_editor;
@@ -1288,7 +1323,7 @@ pub use windows_gdi_renderer::{
     WindowsGdiRenderer, WindowsGdiStyleResolver, WindowsGdiTextLayout,
     WindowsNoFlickerPaintStrategy,
 };
-#[cfg(all(windows, feature = "windows-win32"))]
+#[cfg(all(windows, feature = "windows-host"))]
 #[doc(hidden)]
 pub use windows_win32_host::{
     clear_windows_win32_window_draw_plan, clear_windows_win32_window_draw_plans,
@@ -1320,7 +1355,7 @@ pub use windows_win32_host::{
     WindowsWindowCreateParams, WindowsWindowRole, ZSUI_WIN32_STATUS_MENU_FIRST_COMMAND_ID,
     ZSUI_WIN32_STATUS_MENU_TRACK_FLAGS, ZSUI_WIN32_TRAY_CALLBACK_MESSAGE,
 };
-#[cfg(all(windows, feature = "windows-win32", feature = "document-shell"))]
+#[cfg(all(windows, feature = "windows-host", feature = "document-shell"))]
 #[doc(hidden)]
 pub use windows_win32_text_editor::WindowsWin32OwnedTextEditor;
 

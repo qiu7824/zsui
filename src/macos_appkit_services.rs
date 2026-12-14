@@ -279,8 +279,7 @@ pub(crate) struct MacosAppKitNativeWindowRunReport {
 pub(crate) fn run_macos_appkit_native_window_event_loop(
     specs: &[WindowSpec],
     trays: &[crate::TraySpec],
-    draw_plans: &[Option<crate::NativeDrawPlan>],
-    view_runtimes: &[crate::native::NativeViewInputRuntime],
+    mut views: crate::desktop_runtime::DesktopLaunchViews,
     auto_close_after_ms: Option<u64>,
     capture_path: Option<&Path>,
     proof_inputs: &[crate::NativeViewSmokeInput],
@@ -306,17 +305,15 @@ pub(crate) fn run_macos_appkit_native_window_event_loop(
     let mtm = appkit_main_thread_marker("macos_native_event_loop")?;
     let mut window_service = MacosAppKitWindowService::new()?;
     let mut ids = Vec::with_capacity(specs.len());
-    for (index, spec) in specs.iter().enumerate() {
+    for spec in specs {
         let id = window_service.create_window(&spec.clone().visible(false))?;
-        if let Some(plan) = draw_plans.get(index).and_then(Clone::clone) {
-            window_service.set_window_view_content(
-                id,
-                plan,
-                view_runtimes.get(index).cloned().unwrap_or_default(),
-            )?;
+        let (plan, runtime) = views.take_next();
+        if let Some(plan) = plan {
+            window_service.set_window_view_content(id, plan, runtime)?;
         }
         ids.push(id);
     }
+    drop(views);
 
     let mut menu_service = crate::macos_appkit_menu::MacosAppKitMenuService::new()?;
     if let Some((window, menu)) = ids
@@ -683,12 +680,26 @@ impl WindowService for MacosAppKitWindowService {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct MacosAppKitClipboardService;
 
-impl ClipboardService for MacosAppKitClipboardService {
+// Text editing must not decode unrelated images or require image support
+// when the pasteboard has no string representation.
+pub(crate) struct AppKitEditorClipboard;
+
+impl ClipboardService for AppKitEditorClipboard {
     fn read_clipboard(&mut self) -> ZsuiResult<Option<ClipboardData>> {
         let _mtm = appkit_main_thread_marker("NSPasteboard")?;
-        let text = NSPasteboard::generalPasteboard()
+        Ok(NSPasteboard::generalPasteboard()
             .stringForType(unsafe { NSPasteboardTypeString })
-            .map(|text| ClipboardData::Text(text.to_string()));
+            .map(|text| ClipboardData::Text(text.to_string())))
+    }
+
+    fn write_clipboard(&mut self, data: &ClipboardData) -> ZsuiResult<()> {
+        MacosAppKitClipboardService.write_clipboard(data)
+    }
+}
+
+impl ClipboardService for MacosAppKitClipboardService {
+    fn read_clipboard(&mut self) -> ZsuiResult<Option<ClipboardData>> {
+        let text = AppKitEditorClipboard.read_clipboard()?;
         if text.is_some() {
             Ok(text)
         } else {

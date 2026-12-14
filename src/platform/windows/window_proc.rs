@@ -256,7 +256,11 @@ pub unsafe extern "system" fn zsui_win32_default_window_proc(
                 });
             }
             let minimized = wparam == SIZE_MINIMIZED as usize;
-            let lifecycle_handled = sync_windows_win32_window_view_visibility(hwnd, !minimized);
+            // A hidden HWND can still resize. Only a visible restoration or
+            // WM_SHOWWINDOW may bring a released View back to life.
+            let lifecycle_handled = (minimized
+                || windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(hwnd) != 0)
+                && sync_windows_win32_window_view_visibility(hwnd, !minimized);
             let shell_handled =
                 !minimized && refresh_windows_win32_window_shell_surface(hwnd).is_some();
             let live_view_handled =
@@ -309,7 +313,7 @@ pub unsafe extern "system" fn zsui_win32_default_window_proc(
                 .is_some()
             {
                 0
-            } else if dispatch_windows_win32_window_view_pointer_move_with_modifiers(
+            } else if dispatch_windows_frame_pointer_move(
                 hwnd,
                 point_from_lparam(lparam),
                 windows_pointer_modifiers(wparam),
@@ -524,11 +528,8 @@ pub unsafe extern "system" fn zsui_win32_default_window_proc(
             }
         }
         ZSUI_WIN32_INVALIDATE_VIEW_MESSAGE => {
-            if refresh_windows_win32_window_invalidated_view(hwnd).is_some() {
-                0
-            } else {
-                DefWindowProcW(hwnd, msg, wparam, lparam)
-            }
+            handle_windows_view_wake(hwnd);
+            0
         }
         ZSUI_WIN32_SYNC_NATIVE_HOSTS => {
             if let Some(services) = window_services(hwnd) {

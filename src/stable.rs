@@ -66,6 +66,8 @@ mod design;
 #[cfg(any(feature = "grid", feature = "canvas", feature = "image-preview"))]
 pub use design::*;
 
+#[cfg(feature = "path-icons")]
+pub use crate::IconPathSegment;
 /// Wrapping policy for labels and multiline text editors.
 pub use crate::TextWrap;
 /// Semantic colors resolved by the active native theme.
@@ -76,8 +78,8 @@ pub use crate::{
     StateStyles, TabAppearance, TextWeight,
 };
 /// Validated application vector icon resources.
-#[cfg(feature = "custom-icons")]
-pub use crate::{IconAsset, IconAssetId, IconPathSegment, IconSource};
+#[cfg(feature = "static-icons")]
+pub use crate::{IconAsset, IconAssetId, IconSource};
 
 /// Typed native window commands, including show/hide and close-veto-aware close.
 #[cfg(feature = "window-chrome")]
@@ -220,7 +222,9 @@ impl From<WidgetId> for crate::WidgetId {
 ///
 /// This is intended for worker-thread results, streaming responses and other
 /// app-owned state changes that must become visible without a polling widget.
-/// Requests are coalesced and the rebuild always runs on the native UI thread.
+/// Native desktop hosts coalesce requests until the next draw callback. The
+/// UI thread reads the latest state once. Updates published during that
+/// rebuild request another frame. This does not set a timer or fixed FPS.
 /// Attach each handle to exactly one window created with
 /// [`WindowBuilder::stateful`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -240,6 +244,17 @@ impl InvalidationHandle {
     /// earlier request is already waiting for the native UI thread.
     pub fn request_rebuild(&self) -> bool {
         self.inner.request_rebuild()
+    }
+
+    /// Replaces a shared display snapshot only when it differs. A changed
+    /// snapshot requests a frame after unlocking, and returns true even if
+    /// another worker has already requested that frame.
+    pub fn publish_if_changed<T: PartialEq>(
+        &self,
+        state: &std::sync::Mutex<T>,
+        next: T,
+    ) -> Result<bool, Error> {
+        self.inner.publish_if_changed(state, next).map_err(Error)
     }
 }
 
@@ -285,7 +300,7 @@ impl<Message> Element<Message> {
         self
     }
     /// Assigns a semantic or custom vector icon to an icon or button.
-    #[cfg(feature = "custom-icons")]
+    #[cfg(feature = "static-icons")]
     pub fn icon_source(mut self, source: impl Into<IconSource>) -> Self {
         self.inner = self.inner.icon_source(source);
         self
@@ -378,6 +393,19 @@ impl<Message> Element<Message> {
     /// Draws a theme-resolved one-physical-pixel outline without changing layout.
     pub fn border(mut self, color: ThemeColorToken) -> Self {
         self.inner = self.inner.border(color);
+        self
+    }
+
+    /// Fills the element's surface with a semantic theme color.
+    pub fn background(mut self, color: ThemeColorToken) -> Self {
+        self.inner = self.inner.bg(color);
+        self
+    }
+
+    /// Sets the logical corner radius of a supported surface or border.
+    /// Descendants keep their rectangular clip.
+    pub fn radius(mut self, radius: Dp) -> Self {
+        self.inner = self.inner.radius(radius.into());
         self
     }
 
@@ -523,6 +551,18 @@ pub fn row<Message>(children: impl IntoIterator<Item = Element<Message>>) -> Ele
     Element::from_raw(crate::row(children.into_iter().map(Element::into_raw)))
 }
 
+/// Retains a subtree by comparing the values it reads. Include handler inputs
+/// in the dependency value. Resizing and typography changes can still require layout.
+pub fn memoized_by<Message, D: Eq + Send + Sync + 'static>(
+    id: WidgetId,
+    dependencies: D,
+    build: impl Fn(&D) -> Element<Message> + Send + Sync + 'static,
+) -> Element<Message> {
+    Element::from_raw(crate::memoized_by(id.into(), dependencies, move |deps| {
+        build(deps).into_raw()
+    }))
+}
+
 /// Creates a flexible empty layout element.
 pub fn spacer<Message>() -> Element<Message> {
     Element::from_raw(crate::spacer())
@@ -538,6 +578,116 @@ pub fn text<Message>(value: impl Into<String>) -> Element<Message> {
 #[cfg(feature = "button")]
 pub fn button<Message>(label: impl Into<String>) -> Element<Message> {
     Element::from_raw(crate::button(label))
+}
+
+/// Creates a native button with a custom visual subtree and one accessible name.
+///
+/// Layout, text, icons, images and passive canvases can be combined freely.
+/// Nested actions, editors, scrolling, memo builders and independent semantics
+/// are rejected. Attach events, tooltips and accessibility to the button itself.
+/// Use [`pressable`] to omit the platform button surface.
+#[cfg(feature = "button")]
+pub fn button_with_content<Message>(
+    name: impl Into<String>,
+    content: Element<Message>,
+) -> Result<Element<Message>, Error> {
+    let name = name.into();
+    if name.trim().is_empty() {
+        return Err(Error(crate::ZsuiError::invalid_spec(
+            "button.name",
+            "an accessible name is required",
+        )));
+    }
+    if !content.inner.is_decorative_content(false) {
+        return Err(Error(crate::ZsuiError::invalid_spec(
+            "button.content",
+            "expected decorative layout, text, icons, images or passive canvas content",
+        )));
+    }
+    Ok(Element::from_raw(
+        crate::button(name).with_button_content(content.into_raw()),
+    ))
+}
+
+/// Gives decorative content button behavior without a default bezel or minimum size.
+///
+/// The parent owns the hit target, keyboard focus, enabled state, activation
+/// and accessible name. Size the target with layout and padding. Apply an
+/// [`Appearance`] to the parent for custom hover, press and focus styles.
+/// The content rules match [`button_with_content`].
+///
+/// ```
+/// # #[cfg(all(feature = "button", feature = "label"))]
+/// # fn example() -> Result<(), zsui::stable::Error> {
+/// use zsui::prelude::*;
+/// let save = pressable("Save", column([text("Save"), text("Keep current changes")]))?
+///     .padding(Dp::new(12.0))
+///     .on_click(());
+/// # Ok(())
+/// # }
+/// ```
+#[cfg(feature = "button")]
+pub fn pressable<Message>(
+    name: impl Into<String>,
+    content: Element<Message>,
+) -> Result<Element<Message>, Error> {
+    let button = button_with_content(name, content)?;
+    Ok(Element::from_raw(button.into_raw().without_button_chrome()))
+}
+
+/// Creates a controlled single-selection list with arbitrary decorative rows.
+///
+/// Give every direct row a unique [`WidgetId`] using [`Element::id`]. The
+/// callback receives that same ID even after a reorder. Missing or duplicate
+/// IDs, an unknown selection, and interactive row content are errors. With
+/// accessibility enabled, row text supplies its name unless a label is set.
+#[cfg(feature = "list")]
+pub fn selectable_list<Message: Clone>(
+    rows: impl IntoIterator<Item = Element<Message>>,
+    selected: Option<WidgetId>,
+    on_select: impl Fn(WidgetId) -> Message + Send + Sync + 'static,
+) -> Result<Element<Message>, Error> {
+    let mut ids = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut content = Vec::new();
+    for (index, row) in rows.into_iter().enumerate() {
+        let row = row.into_raw();
+        let error = |reason| {
+            Error(crate::ZsuiError::invalid_spec(
+                format!("list.rows[{index}]"),
+                reason,
+            ))
+        };
+        let id = row
+            .id
+            .ok_or_else(|| error("an explicit row ID is required"))?;
+        if !seen.insert(id.0) {
+            return Err(error("duplicate row ID"));
+        }
+        if !row.is_decorative_content(true) {
+            return Err(error("row content must be decorative"));
+        }
+        ids.push(WidgetId::new(id.0));
+        #[cfg(feature = "accessibility")]
+        let row = row.accessibility_role(crate::ZsAccessibilityRole::ListItem);
+        content.push(row.with_list_item_content());
+    }
+    let selected_index = selected
+        .map(|id| {
+            ids.iter().position(|row| *row == id).ok_or_else(|| {
+                Error(crate::ZsuiError::invalid_spec(
+                    "list.selected",
+                    "selection must identify a direct row",
+                ))
+            })
+        })
+        .transpose()?;
+    let list = crate::list(content, std::convert::identity)
+        .selected_index(selected_index)
+        .on_list_select_with(move |index| on_select(ids[index]));
+    #[cfg(feature = "accessibility")]
+    let list = list.accessibility_role(crate::ZsAccessibilityRole::List);
+    Ok(Element::from_raw(list))
 }
 
 /// Creates a single-line editable text field.
@@ -944,6 +1094,201 @@ mod tests {
     }
 
     struct State(u32);
+
+    #[test]
+    fn stable_pressable_has_one_action_and_no_platform_bezel() {
+        let owner = WidgetId::new(125);
+        let child = WidgetId::new(126);
+        let app = window("Decorative button").size(320, 96).stateful(
+            true,
+            move |enabled| {
+                let content = column([text("Save"), text("Keep changes").id(child)]);
+                let action: Element<_> = typed::pressable("Save document", content)
+                    .unwrap()
+                    .pressed_scale(0.95)
+                    .unwrap()
+                    .enabled(*enabled)
+                    .on_click(())
+                    .into();
+                action.id(owner).padding(Dp::new(8.0))
+            },
+            |enabled, (), _| *enabled = false,
+        );
+        let mut runtime = app.inner.native_view_input_runtime();
+        let interaction = runtime.current_interaction_plan().unwrap();
+        assert_eq!(interaction.hit_targets.len(), 1);
+        let target = interaction.hit_target_for_widget(owner.into()).unwrap();
+        assert!(interaction.hit_target_for_widget(child.into()).is_none());
+        #[cfg(feature = "accessibility")]
+        {
+            assert_eq!(interaction.accessibility_nodes.len(), 1);
+            assert_eq!(
+                interaction.accessibility_nodes[0].label.as_deref(),
+                Some("Save document")
+            );
+            assert_eq!(
+                interaction.accessibility_nodes[0].role,
+                crate::ZsAccessibilityRole::Button
+            );
+        }
+        let plan = runtime.current_composed_draw_plan().unwrap();
+        assert!(matches!(
+            plan.commands.first(),
+            Some(crate::NativeDrawCommand::RoundRect {
+                fill: crate::NativeDrawFill::RoleWithAlpha { alpha: 0, .. },
+                stroke: None,
+                ..
+            })
+        ));
+        let subtitle = plan
+            .commands
+            .iter()
+            .find_map(|cmd| match cmd {
+                crate::NativeDrawCommand::Text(text) if text.text == "Keep changes" => {
+                    Some(text.bounds)
+                }
+                _ => None,
+            })
+            .unwrap();
+        let point = crate::Point {
+            x: subtitle.x + 2,
+            y: subtitle.y + 2,
+        };
+        let down = runtime.dispatch_pointer_down(point, false);
+        assert!(down.redraw_plan.unwrap().commands.iter().any(|cmd| matches!(
+            cmd, crate::NativeDrawCommand::RoundRect { rect, .. } if rect.width < target.bounds.width
+        )));
+        assert_eq!(
+            runtime
+                .current_interaction_plan()
+                .unwrap()
+                .hit_target_for_widget(owner.into()),
+            Some(target)
+        );
+        assert_eq!(runtime.dispatch_pointer_up(point).message_count, 1);
+        assert_eq!(runtime.dispatch_pointer_click(point).message_count, 0);
+        assert!(runtime
+            .current_interaction_plan()
+            .unwrap()
+            .first_focus_target()
+            .is_none());
+        #[cfg(feature = "accessibility")]
+        assert_eq!(
+            runtime
+                .dispatch_accessibility_invoke(owner.into())
+                .message_count,
+            0
+        );
+    }
+
+    #[test]
+    fn stable_content_button_routes_keyboard_and_keeps_outline_above_content_transparent() {
+        let app = window("Custom button").size(240, 80).stateful(
+            (),
+            |_| {
+                button_with_content("Confirm", text("Continue"))
+                    .unwrap()
+                    .id(WidgetId::new(7))
+                    .background(ThemeColorToken::SurfaceRaised)
+                    .radius(Dp::new(8.0))
+                    .border(ThemeColorToken::Border)
+                    .on_click(())
+            },
+            |_, (), _| {},
+        );
+        let mut runtime = app.inner.native_view_input_runtime();
+        runtime.dispatch_key(crate::NativeViewKey::Tab);
+        for key in [crate::NativeViewKey::Enter, crate::NativeViewKey::Space] {
+            assert_eq!(runtime.dispatch_key(key).message_count, 1);
+        }
+        #[cfg(feature = "accessibility")]
+        assert_eq!(
+            runtime
+                .dispatch_accessibility_invoke(crate::WidgetId::new(7))
+                .message_count,
+            1
+        );
+        let commands = runtime.current_composed_draw_plan().unwrap().commands;
+        let text = commands.iter().position(|command| matches!(command, crate::NativeDrawCommand::Text(t) if t.text == "Continue")).unwrap();
+        assert!(commands[..text].iter().any(|command| matches!(
+            command,
+            crate::NativeDrawCommand::RoundRect {
+                fill: crate::NativeDrawFill::Role(crate::ColorRole::SurfaceRaised),
+                ..
+            }
+        )));
+        assert!(commands[text + 1..].iter().any(|command| matches!(
+            command,
+            crate::NativeDrawCommand::RoundRect {
+                fill: crate::NativeDrawFill::RoleWithAlpha { alpha: 0, .. },
+                stroke: Some(_),
+                ..
+            }
+        )));
+    }
+
+    #[test]
+    fn stable_decorative_content_rejects_nested_behavior() {
+        assert!(pressable::<()>(" ", text("unnamed")).is_err());
+        assert!(pressable("Outer", row([button("Inner").on_click(())])).is_err());
+        assert!(typed::button::<()>("A").pressed_scale(f32::NAN).is_err());
+        assert!(typed::button::<()>("A").pressed_scale(1.1).is_err());
+        #[cfg(feature = "textbox")]
+        assert!(button_with_content::<()>("Outer", column([textbox("edit")])).is_err());
+        #[cfg(feature = "scroll")]
+        assert!(pressable::<()>("Outer", column([text("Body")]).auto_scroll_y()).is_err());
+    }
+
+    #[cfg(feature = "list")]
+    #[test]
+    fn stable_selectable_list_maps_reordered_rows_by_id() {
+        let a = WidgetId::new(42);
+        let b = WidgetId::new(51);
+        let row = |id| column([text("Title"), text("Detail")]).id(id);
+        assert!(selectable_list([text("Missing")], None, std::convert::identity).is_err());
+        assert!(selectable_list([row(a), row(a)], None, std::convert::identity).is_err());
+        assert!(selectable_list([row(a)], Some(b), std::convert::identity).is_err());
+        assert!(selectable_list([button("Action").id(b)], None, std::convert::identity).is_err());
+        let app = window("Rows").size(300, 150).stateful(
+            (false, None),
+            move |(reverse, selected)| {
+                let ids = if *reverse { [b, a] } else { [a, b] };
+                selectable_list(ids.map(row), *selected, std::convert::identity).unwrap()
+            },
+            move |state, id, _| {
+                assert_eq!(id, b);
+                *state = (!state.0, Some(id));
+            },
+        );
+        let mut runtime = app.inner.native_view_input_runtime();
+        for _ in 0..2 {
+            let target = runtime
+                .current_interaction_plan()
+                .unwrap()
+                .hit_target_for_widget(b.into())
+                .unwrap();
+            assert_eq!(
+                runtime
+                    .dispatch_pointer_click(crate::Point {
+                        x: target.bounds.x + 2,
+                        y: target.bounds.y + 2,
+                    })
+                    .message_count,
+                1
+            );
+            #[cfg(feature = "accessibility")]
+            {
+                let interaction = runtime.current_interaction_plan().unwrap();
+                let selected = interaction
+                    .accessibility_nodes
+                    .iter()
+                    .find(|n| n.selected == Some(true))
+                    .unwrap();
+                assert_eq!(selected.widget, b.into());
+                assert_eq!(selected.label.as_deref(), Some("Title. Detail"));
+            }
+        }
+    }
 
     #[test]
     fn stable_stateful_window_uses_the_shared_live_runtime() {

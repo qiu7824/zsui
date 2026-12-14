@@ -1,0 +1,27 @@
+{
+  "schema_version": 1,
+  "root": {
+    "id": "save",
+    "component": "button",
+    "properties": { "label": "保存文档", "pressed_scale": 0.98 },
+    "action_bindings": { "click": "save" },
+    "layout": { "padding": 12 },
+    "children": [{
+      "id": "save-face",
+      "component": "stack",
+      "layout": { "direction": "horizontal", "gap": 12, "align": "center" },
+      "children": [
+        { "id": "save-icon", "component": "icon", "properties": { "icon": "Save" } },
+        {
+          "id": "save-copy",
+          "component": "stack",
+          "layout": { "direction": "vertical", "gap": 4 },
+          "children": [
+            { "id": "save-title", "component": "text", "properties": { "text": "保存文档", "text_role": "body" } },
+            { "id": "save-detail", "component": "text", "properties": { "text": "保留当前修改", "text_role": "caption" } }
+          ]
+        }
+      ]
+    }]
+  }
+}

@@ -10,6 +10,7 @@ impl WindowsWin32ViewInputRoute {
             WindowsSharedInputKind::PointerUp(target),
         ));
         report.click_count = 1;
+        report.unhandled_click_count = usize::from(!report.handled);
         report
     }
 

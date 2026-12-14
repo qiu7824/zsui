@@ -32,23 +32,15 @@ impl DesktopRuntimeBackend for Backend {
         #[cfg(feature = "windows-font-sharing")]
         let _font_sharing =
             crate::rust_text_renderer::font_files::SharingScope::for_windows(request.windows.len());
-        let input_routes = request
-            .view_runtimes
-            .iter()
-            .map(crate::windows_win32_host::windows_win32_view_input_route)
-            .collect::<Vec<_>>();
-        let shell_routes = request
-            .shell_runtimes
-            .into_iter()
-            .map(|runtime| runtime.map(crate::windows_win32_host::WindowsWin32ShellInputRoute::new))
-            .collect::<Vec<_>>();
-        crate::windows_win32_host::run_windows_win32_native_window_event_loop_with_routes_and_status_items(
+        if request.windows.is_empty() {
+            return Ok(());
+        }
+        let handles = crate::windows_win32_host::create_owned_windows_for_launch(
             &request.windows,
-            &request.draw_plans,
-            &input_routes,
-            &shell_routes,
-            &request.trays,
-        )
+            super::DesktopLaunchViews::new(request.draw_plans, request.view_runtimes),
+            request.shell_runtimes,
+        )?;
+        crate::windows_win32_host::run_owned_windows_with_status_items(handles, &request.trays)
     }
 
     fn run_smoke_event_loop(
@@ -89,6 +81,11 @@ impl DesktopRuntimeBackend for Backend {
         sample_point: &'static str,
     ) -> Option<crate::NativeProofProcessMemoryEvidence> {
         super::process_memory::capture_windows(sample_point)
+    }
+
+    #[cfg(feature = "text-input-core")]
+    fn editor_clipboard() -> impl crate::ClipboardService {
+        crate::native_clipboard::editor::TextClipboard
     }
 
     #[cfg(feature = "clipboard")]

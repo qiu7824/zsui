@@ -1,59 +1,142 @@
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WindowPlanUpdate {
+    // Setup, resize and manual host calls can need pixels before ShowWindow.
+    Immediate,
+    // Publish the latest input plan and schedule damage comparison.
+    Pending,
+    // Already in WM_PAINT. Merge the new plan before comparing damage.
+    Frame,
+}
+
 pub fn set_windows_win32_window_draw_plan(hwnd: HWND, plan: NativeDrawPlan) -> bool {
+    publish_window_draw_plan(hwnd, plan, WindowPlanUpdate::Immediate)
+}
+
+fn install_windows_win32_window_draw_plan(hwnd: HWND, plan: NativeDrawPlan) {
+    publish_window_draw_plan(hwnd, plan, WindowPlanUpdate::Pending);
+}
+
+/// Publish immediately for native child placement, focus and print snapshots.
+/// Remember the pre-burst plan only until the next native paint.
+fn publish_window_draw_plan(hwnd: HWND, plan: NativeDrawPlan, update: WindowPlanUpdate) -> bool {
     if hwnd.is_null() {
         return false;
     }
     apply_windows_win32_window_theme(hwnd, plan.theme_mode);
-    // Paint with the same text engine the View route measures with.
     let route_resources = windows_win32_window_view_text_resources(hwnd);
     let mut plans = window_draw_plans()
         .lock()
         .expect("window draw plan registry should not be poisoned");
-    let hwnd = hwnd as isize;
     let plan = Arc::new(plan);
-    if let Some(record) = plans.iter_mut().find(|record| record.hwnd == hwnd) {
+    let track_damage = update == WindowPlanUpdate::Pending;
+    let mut first_change = false;
+    let mut first_plan = false;
+    if let Some(record) = plans.iter_mut().find(|record| record.hwnd == hwnd as isize) {
+        if !track_damage {
+            // Initial setup and surface replacement own their full repaint.
+            record.damage_base = None;
+        } else if record.damage_base.is_none() {
+            record.damage_base = Some(record.plan.clone());
+            first_change = true;
+        }
         record.plan = plan;
     } else {
         plans.push(WindowsWindowDrawPlanRecord {
-            hwnd,
+            hwnd: hwnd as isize,
             plan,
+            damage_base: None,
             renderer_resources: route_resources.unwrap_or_default(),
         });
+        first_plan = track_damage;
     }
     drop(plans);
-    sync_windows_native_hosts(hwnd as HWND);
-    if let Some(services) = window_services(hwnd as HWND) {
+    if first_plan {
+        unsafe {
+            InvalidateRect(hwnd, null(), 0);
+        }
+    } else if first_change {
+        request_windows_frame(hwnd);
+    }
+    sync_windows_native_hosts(hwnd);
+    if let Some(services) = window_services(hwnd) {
+        if update == WindowPlanUpdate::Immediate || first_plan {
+            if let Err(error) = services.present_layered() {
+                services.record_error(error);
+            }
+        }
         services.sync_appearance();
+        if update == WindowPlanUpdate::Frame {
+            services.sync_native_focus();
+        }
     }
     true
 }
 
-/// Installs a rebuilt plan and invalidates only the pixels it changes, so a
-/// ticking counter repaints its own text instead of the whole window.
-fn install_windows_win32_window_draw_plan(hwnd: HWND, plan: NativeDrawPlan) {
+/// Ask for WM_PAINT without dirtying the whole client. The changed regions
+/// are known only after merging input plans and any worker invalidation.
+fn request_windows_frame(hwnd: HWND) {
+    use windows_sys::Win32::Graphics::Gdi::{RedrawWindow, RDW_INTERNALPAINT};
+    unsafe {
+        if RedrawWindow(hwnd, null(), null_mut(), RDW_INTERNALPAINT) == 0 {
+            InvalidateRect(hwnd, null(), 0);
+        }
+    }
+}
+
+fn take_window_damage_base(hwnd: HWND) -> Option<Arc<NativeDrawPlan>> {
+    window_draw_plans()
+        .lock()
+        .expect("window draw plan registry should not be poisoned")
+        .iter_mut()
+        .find(|record| record.hwnd == hwnd as isize)?
+        .damage_base
+        .take()
+}
+
+/// Resolve the last plan before BeginPaint claims the system update region.
+fn prepare_windows_frame(hwnd: HWND) -> crate::render_protocol::NativeDrawPlanDamage {
     use crate::render_protocol::{native_draw_plan_damage, NativeDrawPlanDamage};
 
-    let damage = window_draw_plan(hwnd).map_or(NativeDrawPlanDamage::Full, |previous| {
-        native_draw_plan_damage(&previous, &plan)
-    });
-    if !set_windows_win32_window_draw_plan(hwnd, plan) {
-        return;
+    let mut base = take_window_damage_base(hwnd);
+    if let Some(plan) = take_windows_view_frame(hwnd) {
+        base = base.or_else(|| window_draw_plan(hwnd));
+        publish_window_draw_plan(hwnd, plan, WindowPlanUpdate::Frame);
+        if base.is_none() {
+            return NativeDrawPlanDamage::Full;
+        }
     }
-    let area = match damage {
-        NativeDrawPlanDamage::Unchanged => return,
-        NativeDrawPlanDamage::Area(rect) => Some(RECT {
-            left: rect.x,
-            top: rect.y,
-            right: rect.x.saturating_add(rect.width),
-            bottom: rect.y.saturating_add(rect.height),
-        }),
-        NativeDrawPlanDamage::Full => None,
+    let Some(previous) = base else {
+        return NativeDrawPlanDamage::Unchanged;
     };
+    let Some(plan) = window_draw_plan(hwnd) else {
+        return NativeDrawPlanDamage::Unchanged;
+    };
+    native_draw_plan_damage(&previous, &plan)
+}
+
+fn invalidate_windows_damage(hwnd: HWND, damage: crate::render_protocol::NativeDrawPlanDamage) {
+    use crate::render_protocol::NativeDrawPlanDamage;
     unsafe {
-        InvalidateRect(
-            hwnd,
-            area.as_ref().map_or(null(), |area| area as *const RECT),
-            0,
-        );
+        match damage {
+            NativeDrawPlanDamage::Unchanged => {}
+            NativeDrawPlanDamage::Areas(rects) => {
+                for rect in rects {
+                    InvalidateRect(
+                        hwnd,
+                        &RECT {
+                            left: rect.x,
+                            top: rect.y,
+                            right: rect.x.saturating_add(rect.width),
+                            bottom: rect.y.saturating_add(rect.height),
+                        },
+                        0,
+                    );
+                }
+            }
+            NativeDrawPlanDamage::Full => {
+                InvalidateRect(hwnd, null(), 0);
+            }
+        }
     }
 }
 
@@ -620,9 +703,33 @@ impl NativeMainWindowHost for WindowsWin32MainWindowHost {
 }
 
 unsafe fn paint_no_flicker_background(hwnd: HWND) -> LRESULT {
+    let damage = prepare_windows_frame(hwnd);
+    #[cfg(feature = "window-surface")]
+    if let Some(services) = window_services(hwnd)
+        .filter(|services| services.integration.borrow().surface != crate::WindowSurface::Opaque)
+    {
+        // UpdateLayeredWindow presents a whole premultiplied surface. An
+        // internal WM_PAINT can have no GDI update rectangle on these HWNDs.
+        use windows_sys::Win32::Graphics::Gdi::{GetUpdateRect, ValidateRect};
+        let exposed = GetUpdateRect(hwnd, null_mut(), 0) != 0;
+        ValidateRect(hwnd, null());
+        if exposed || damage != crate::render_protocol::NativeDrawPlanDamage::Unchanged {
+            if let Err(error) = services.present_layered() {
+                services.record_error(error);
+            }
+        }
+        return 0;
+    }
+
+    invalidate_windows_damage(hwnd, damage);
     let mut ps: PAINTSTRUCT = zeroed();
     let target = BeginPaint(hwnd, &mut ps);
     if target.is_null() {
+        return 0;
+    }
+    if ps.rcPaint.right <= ps.rcPaint.left || ps.rcPaint.bottom <= ps.rcPaint.top {
+        // An internal paint can resolve to an unchanged frame, including D2D.
+        EndPaint(hwnd, &ps);
         return 0;
     }
 
@@ -663,13 +770,17 @@ unsafe fn paint_no_flicker_background(hwnd: HWND) -> LRESULT {
             // the thread's band when the update fits, otherwise through a
             // buffered paint the size of the update.
             let surface = window_paint_surface(hwnd);
-            let full_client = dirty.left == rect.left
+            // rcPaint encloses all islands in the update region. Retrieve the
+            // actual DC clip before deciding whether this is a full repaint.
+            let bands = windows_dirty_rectangles(target);
+            let full_client = bands.is_empty()
+                && dirty.left == rect.left
                 && dirty.top == rect.top
                 && dirty.right == rect.right
                 && dirty.bottom == rect.bottom;
             let integrated = window_services(hwnd)
                 .is_some_and(|services| services.integration.borrow().title_bar.is_some());
-            if full_client || integrated {
+            if full_client {
                 // Restore and explicit whole-window redraws keep the established
                 // replay path; damage culling cannot save work for a full frame.
                 if let Some(mut buffered) = WindowsBufferedPaint::begin(target, &rect) {
@@ -679,11 +790,27 @@ unsafe fn paint_no_flicker_background(hwnd: HWND) -> LRESULT {
                 } else {
                     surface.paint(target, rect, None);
                 }
-            } else if !paint_window_band(&surface, target, dirty) {
-                if let Some(mut buffered) = WindowsBufferedPaint::begin(target, &dirty) {
-                    surface.paint_area(buffered.hdc(), dirty, &mut buffered);
+            } else {
+                let areas = if bands.is_empty() {
+                    std::slice::from_ref(&dirty)
                 } else {
-                    surface.paint(target, rect, None);
+                    &bands
+                };
+                for &area in areas {
+                    // Caption alpha is owned by BufferedPaint; the reusable
+                    // opaque band cannot preserve the DWM button cutout.
+                    if integrated || !paint_window_band(&surface, target, area) {
+                        if let Some(mut buffered) = WindowsBufferedPaint::begin(target, &area) {
+                            surface.paint_area(buffered.hdc(), area, &mut buffered);
+                            #[cfg(feature = "window-chrome")]
+                            if integrated {
+                                paint_integrated_caption(hwnd, &mut buffered);
+                            }
+                        } else {
+                            surface.paint(target, rect, None);
+                            break;
+                        }
+                    }
                 }
             }
         }
@@ -691,6 +818,92 @@ unsafe fn paint_no_flicker_background(hwnd: HWND) -> LRESULT {
 
     EndPaint(hwnd, &ps);
     0
+}
+
+/// Read the system clip inside BeginPaint/EndPaint, when it includes both
+/// exposure and application invalidations. The ordinary single-rectangle
+/// path does not allocate a region.
+unsafe fn windows_dirty_rectangles(dc: windows_sys::Win32::Graphics::Gdi::HDC) -> Vec<RECT> {
+    use windows_sys::Win32::Graphics::Gdi::{
+        CreateRectRgn, DeleteObject, GetClipBox, GetDCOrgEx, GetRandomRgn, OffsetRgn,
+        COMPLEXREGION, SYSRGN,
+    };
+    let mut bounds: RECT = zeroed();
+    let mut origin: POINT = zeroed();
+    if GetClipBox(dc, &mut bounds) != COMPLEXREGION || GetDCOrgEx(dc, &mut origin) == 0 {
+        return Vec::new();
+    }
+    let region = CreateRectRgn(0, 0, 0, 0);
+    if region.is_null() {
+        return Vec::new();
+    }
+    let rects = if GetRandomRgn(dc, region, SYSRGN as i32) == 1
+        && OffsetRgn(region, origin.x.saturating_neg(), origin.y.saturating_neg()) != 0
+    {
+        windows_region_rectangles(region)
+    } else {
+        Vec::new()
+    };
+    DeleteObject(region);
+    rects
+}
+
+unsafe fn windows_region_rectangles(region: windows_sys::Win32::Graphics::Gdi::HRGN) -> Vec<RECT> {
+    use std::mem::size_of;
+    use windows_sys::Win32::Graphics::Gdi::{GetRegionData, RDH_RECTANGLES, RGNDATAHEADER};
+    const HEADER: usize = size_of::<RGNDATAHEADER>();
+    const STRIDE: usize = size_of::<RECT>();
+    const {
+        assert!(HEADER % STRIDE == 0);
+    }
+    let bytes = GetRegionData(region, 0, std::ptr::null_mut());
+    if (bytes as usize) < HEADER {
+        return Vec::new();
+    }
+    let mut storage: Vec<RECT> = Vec::new();
+    let slots = (bytes as usize).div_ceil(STRIDE);
+    if storage.try_reserve_exact(slots).is_err() {
+        return Vec::new();
+    }
+    storage.resize(slots, zeroed());
+    let written = GetRegionData(region, bytes, storage.as_mut_ptr().cast()) as usize;
+    if written < HEADER || written > bytes as usize {
+        return Vec::new();
+    }
+    // RGNDATA is a header followed by RECTs. Keep the allocation aligned for
+    // both structures and validate the count against the bytes actually read.
+    let header = storage.as_ptr().cast::<RGNDATAHEADER>().read_unaligned();
+    let count = header.nCount as usize;
+    if header.dwSize as usize != HEADER
+        || header.iType != RDH_RECTANGLES
+        || count > (written - HEADER) / STRIDE
+    {
+        return Vec::new();
+    }
+    let start = HEADER / STRIDE;
+    storage.copy_within(start..start + count, 0);
+    storage.truncate(count);
+    storage
+}
+
+#[test]
+fn sparse_gdi_region_preserves_every_island() {
+    use windows_sys::Win32::Graphics::Gdi::{CombineRgn, CreateRectRgn, DeleteObject, RGN_OR};
+    let areas = unsafe {
+        let region = CreateRectRgn(0, 0, 0, 0);
+        for n in 0..300 {
+            let island = CreateRectRgn(3 * n, 0, 3 * n + 1, 1);
+            CombineRgn(region, region, island, RGN_OR);
+            DeleteObject(island);
+        }
+        let areas = windows_region_rectangles(region);
+        DeleteObject(region);
+        areas
+    };
+    assert_eq!(areas.len(), 300);
+    for (n, rect) in areas.iter().enumerate() {
+        assert_eq!((rect.left, rect.right), (3 * n as i32, 3 * n as i32 + 1));
+    }
 }
 
 /// Presents `dirty` with one `BitBlt` from the UI thread's band. Returns

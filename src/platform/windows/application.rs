@@ -2,6 +2,8 @@
 struct WindowsWindowDrawPlanRecord {
     hwnd: isize,
     plan: Arc<NativeDrawPlan>,
+    // First plan in an unpainted burst. Intermediate plans can be dropped.
+    damage_base: Option<Arc<NativeDrawPlan>>,
     renderer_resources: WindowsGdiResourceCache,
 }
 
@@ -10,6 +12,7 @@ struct WindowsWindowViewInputRouteRecord {
     hwnd: isize,
     route: WindowsWin32ViewInputRoute,
     report: WindowsWin32ViewInputDispatchReport,
+    handled_pointer_events: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -256,6 +259,43 @@ pub fn create_owned_windows_for_specs_with_routes(
     input_routes: &[Option<WindowsWin32ViewInputRoute>],
     shell_routes: &[Option<WindowsWin32ShellInputRoute>],
 ) -> ZsuiResult<Vec<WindowsWin32OwnedMainWindowHandles>> {
+    // Borrowed low-level inputs stay reusable by their caller.
+    create_windows_with_content(specs, &mut |index| WindowsLaunchContent {
+        plan: draw_plans.get(index).cloned().flatten(),
+        input: input_routes.get(index).cloned().flatten(),
+        shell: shell_routes.get(index).cloned().flatten(),
+    })
+}
+
+pub(crate) fn create_owned_windows_for_launch(
+    specs: &[WindowSpec],
+    mut views: crate::desktop_runtime::DesktopLaunchViews,
+    shells: impl IntoIterator<Item = Option<ZsShellRuntime>>,
+) -> ZsuiResult<Vec<WindowsWin32OwnedMainWindowHandles>> {
+    let mut shells = shells.into_iter();
+    create_windows_with_content(specs, &mut |_| {
+        let (plan, runtime) = views.take_next();
+        WindowsLaunchContent {
+            plan,
+            input: windows_win32_view_input_route(runtime),
+            shell: shells
+                .next()
+                .flatten()
+                .map(WindowsWin32ShellInputRoute::new),
+        }
+    })
+}
+
+struct WindowsLaunchContent {
+    plan: Option<NativeDrawPlan>,
+    input: Option<WindowsWin32ViewInputRoute>,
+    shell: Option<WindowsWin32ShellInputRoute>,
+}
+
+fn create_windows_with_content(
+    specs: &[WindowSpec],
+    content: &mut dyn FnMut(usize) -> WindowsLaunchContent,
+) -> ZsuiResult<Vec<WindowsWin32OwnedMainWindowHandles>> {
     let _dpi = WindowsDpiScope::enter()?;
     ACTIVE_MAIN_WINDOW_COUNT.store(0, Ordering::SeqCst);
     clear_windows_win32_window_draw_plans();
@@ -273,18 +313,19 @@ pub fn create_owned_windows_for_specs_with_routes(
         let icon_path = request.icon_path.clone();
         match host.create_main_windows(request) {
             NativeMainWindowPresentation::Created(created) => {
-                if let Some(Some(plan)) = draw_plans.get(index) {
-                    set_windows_win32_window_draw_plan(created.main, plan.clone());
+                let initial = content(index);
+                if let Some(plan) = initial.plan {
+                    set_windows_win32_window_draw_plan(created.main, plan);
                     host.request_main_window_area_repaint(created.main, None, false);
                     unsafe {
                         UpdateWindow(created.main);
                     }
                 }
-                if let Some(Some(route)) = input_routes.get(index) {
-                    set_windows_win32_window_view_input_route(created.main, route.clone());
+                if let Some(route) = initial.input {
+                    set_windows_win32_window_view_input_route(created.main, route);
                 }
-                if let Some(Some(route)) = shell_routes.get(index) {
-                    set_windows_win32_window_shell_input_route(created.main, route.clone());
+                if let Some(route) = initial.shell {
+                    set_windows_win32_window_shell_input_route(created.main, route);
                 }
                 host.apply_main_window_appearance(created.main);
                 host.apply_main_window_appearance(created.quick);
@@ -610,11 +651,21 @@ pub fn run_windows_win32_native_window_event_loop_with_routes_and_status_items(
     if specs.is_empty() {
         return Ok(());
     }
-    let _handles =
+    let handles =
         create_owned_windows_for_specs_with_routes(specs, draw_plans, input_routes, shell_routes)?;
+    run_owned_windows_with_status_items(handles, status_items)
+}
+
+pub(crate) fn run_owned_windows_with_status_items(
+    handles: Vec<WindowsWin32OwnedMainWindowHandles>,
+    status_items: &[TraySpec],
+) -> ZsuiResult<()> {
+    if handles.is_empty() {
+        return Ok(());
+    }
     let mut _status_item_host = None;
     if !status_items.is_empty() {
-        let mut host = WindowsWin32StatusItemHost::new(_handles[0].main());
+        let mut host = WindowsWin32StatusItemHost::new(handles[0].main());
         for status_item in status_items {
             match host.create_status_item(NativeStatusItemRequest::from_tray_spec(status_item)) {
                 NativeStatusItemPresentation::Created(_) => {}
@@ -630,8 +681,8 @@ pub fn run_windows_win32_native_window_event_loop_with_routes_and_status_items(
         }
         _status_item_host = Some(host);
     }
-    let outcome = WindowsWin32MessageLoop::run_with_windows(&_handles);
-    if let Some(error) = _handles
+    let outcome = WindowsWin32MessageLoop::run_with_windows(&handles);
+    if let Some(error) = handles
         .iter()
         .filter_map(|handle| handle.services.as_ref())
         .find_map(|services| services.error.borrow_mut().take())

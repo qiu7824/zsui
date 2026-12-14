@@ -12,6 +12,44 @@ pub fn button<M>(label: impl Into<String>) -> Button<M> {
     Button(super::button(label))
 }
 
+/// Creates a button with a custom visual subtree and the native button surface.
+#[cfg(feature = "button")]
+pub fn button_with_content<M>(
+    name: impl Into<String>,
+    content: Element<M>,
+) -> Result<Button<M>, super::Error> {
+    super::button_with_content(name, content).map(Button)
+}
+
+/// Makes a decorative subtree a single button without a default bezel.
+#[cfg(feature = "button")]
+pub fn pressable<M>(
+    name: impl Into<String>,
+    content: Element<M>,
+) -> Result<Button<M>, super::Error> {
+    super::pressable(name, content).map(Button)
+}
+
+#[cfg(feature = "button")]
+impl<M> Button<M> {
+    /// Scales the visual contents around the button center while pressed.
+    /// Accepts a finite ratio from 0.001 to 1.0, rounded to a thousandth.
+    /// Hit testing, layout and accessibility bounds stay unchanged.
+    pub fn pressed_scale(self, ratio: f32) -> Result<Self, super::Error> {
+        if !(0.001..=1.0).contains(&ratio) {
+            return Err(super::Error(crate::ZsuiError::invalid_spec(
+                "button.pressed_scale",
+                "expected a finite value between 0.001 and 1",
+            )));
+        }
+        Ok(Self(Element::from_raw(
+            self.0
+                .into_raw()
+                .with_pressed_scale((ratio * 1000.0).round() as u16),
+        )))
+    }
+}
+
 #[cfg(feature = "button")]
 impl<M: Clone> Button<M> {
     /// Sets the activation message.

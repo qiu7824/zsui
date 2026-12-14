@@ -103,6 +103,9 @@ impl WindowsWin32ViewInputRoute {
     fn suspend_view_when_hidden(&mut self) -> bool {
         let changed = self.shared_runtime.suspend_view_when_hidden();
         if changed {
+            // The shared View drops captures on suspension. Forget the
+            // corresponding host counters before processing the next input.
+            self.drag = WindowsDragState::default();
             self.pending_utf16_high_surrogate = None;
             self.pending_draw_plan = None;
             self.text_resources.release_idle_memory();
@@ -195,7 +198,11 @@ impl WindowsWin32ViewInputRoute {
     }
 
     fn refresh_invalidated_view(&mut self) -> WindowsWin32ViewInputDispatchReport {
-        let report = self.shared_runtime.refresh_invalidated_view();
+        let report = self
+            .shared_runtime
+            .dispatch_invalidation_command()
+            .or_else(|| self.shared_runtime.refresh_invalidated_frame())
+            .unwrap_or_default();
         self.adapt_shared_report(report, WindowsSharedInputKind::Background)
     }
 
@@ -398,60 +405,65 @@ impl WindowsWin32ViewInputRoute {
         self.sync_shared_host_state();
 
         let target = kind.target();
-        let text_drag_ended = self.shared_text_drag_active && !shared.text_drag_active;
-        self.shared_text_drag_active = shared.text_drag_active;
+        // Notifications and commands are allowed between pointer events.
+        // An omitted drag flag on such a report is not a pointer release.
+        self.shared_runtime.populate_drag_state(&mut shared);
+        // A plain click also captures the editor until button-up. Count
+        // only a completed gesture that actually received a move.
+        let text_drag_ended = self.drag.text_moved
+            && !shared.text_drag_active
+            && matches!(kind, WindowsSharedInputKind::PointerUp(_));
+        self.drag.text_moved = shared.text_drag_active
+            && (self.drag.text_moved || matches!(kind, WindowsSharedInputKind::PointerMove));
         #[cfg(feature = "canvas")]
         let canvas_pointer_drag_started =
-            !self.shared_canvas_pointer_drag_active && shared.canvas_pointer_drag_active;
+            !self.drag.canvas_pointer && shared.canvas_pointer_drag_active;
         #[cfg(feature = "canvas")]
         if canvas_pointer_drag_started {
-            self.shared_canvas_pointer_drag_moved = false;
+            self.drag.canvas_pointer_moved = false;
         }
         #[cfg(feature = "canvas")]
         if matches!(kind, WindowsSharedInputKind::PointerMove)
             && shared.canvas_pointer_drag_active
             && shared.canvas_pointer_event_count > 0
         {
-            self.shared_canvas_pointer_drag_moved = true;
+            self.drag.canvas_pointer_moved = true;
         }
         #[cfg(feature = "canvas")]
-        let canvas_pointer_drag_ended = self.shared_canvas_pointer_drag_active
+        let canvas_pointer_drag_ended = self.drag.canvas_pointer
             && !shared.canvas_pointer_drag_active
-            && self.shared_canvas_pointer_drag_moved;
+            && self.drag.canvas_pointer_moved;
         #[cfg(feature = "canvas")]
         {
-            self.shared_canvas_pointer_drag_active = shared.canvas_pointer_drag_active;
+            self.drag.canvas_pointer = shared.canvas_pointer_drag_active;
             if !shared.canvas_pointer_drag_active {
-                self.shared_canvas_pointer_drag_moved = false;
+                self.drag.canvas_pointer_moved = false;
             }
         }
         #[cfg(feature = "slider")]
-        let slider_drag_ended = self.shared_slider_drag_active && !shared.slider_drag_active;
+        let slider_drag_ended = self.drag.slider && !shared.slider_drag_active;
         #[cfg(feature = "slider")]
         {
-            self.shared_slider_drag_active = shared.slider_drag_active;
+            self.drag.slider = shared.slider_drag_active;
         }
         #[cfg(feature = "scroll")]
-        let scrollbar_drag_ended =
-            self.shared_scrollbar_drag_active && !shared.scrollbar_drag_active;
+        let scrollbar_drag_ended = self.drag.scrollbar && !shared.scrollbar_drag_active;
         #[cfg(feature = "scroll")]
         {
-            self.shared_scrollbar_drag_active = shared.scrollbar_drag_active;
+            self.drag.scrollbar = shared.scrollbar_drag_active;
         }
         #[cfg(feature = "virtual-list")]
-        let items_repeater_scrollbar_drag_ended = self.shared_items_repeater_scrollbar_drag_active
-            && !shared.items_repeater_scrollbar_drag_active;
+        let items_repeater_scrollbar_drag_ended =
+            self.drag.items_repeater_scrollbar && !shared.items_repeater_scrollbar_drag_active;
         #[cfg(feature = "virtual-list")]
         {
-            self.shared_items_repeater_scrollbar_drag_active =
-                shared.items_repeater_scrollbar_drag_active;
+            self.drag.items_repeater_scrollbar = shared.items_repeater_scrollbar_drag_active;
         }
         #[cfg(feature = "color-picker")]
-        let color_picker_drag_ended =
-            self.shared_color_picker_drag_active && !shared.color_picker_drag_active;
+        let color_picker_drag_ended = self.drag.color_picker && !shared.color_picker_drag_active;
         #[cfg(feature = "color-picker")]
         {
-            self.shared_color_picker_drag_active = shared.color_picker_drag_active;
+            self.drag.color_picker = shared.color_picker_drag_active;
         }
 
         let mut report = WindowsWin32ViewInputDispatchReport {

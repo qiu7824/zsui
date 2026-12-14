@@ -824,18 +824,15 @@ impl ZsImageFrame {
         height: u32,
         rgba8: impl Into<Vec<u8>>,
     ) -> crate::ZsuiResult<Self> {
-        let rgba8 = rgba8.into();
-        validate_image_buffer(width, height, rgba8.len())?;
-        let mut bgra = Vec::with_capacity(rgba8.len());
-        for pixel in rgba8.chunks_exact(4) {
+        let mut bgra = rgba8.into();
+        validate_image_buffer(width, height, bgra.len())?;
+        for pixel in bgra.chunks_exact_mut(4) {
             let alpha = u16::from(pixel[3]);
             let premultiply = |channel: u8| ((u16::from(channel) * alpha + 127) / 255) as u8;
-            bgra.extend_from_slice(&[
-                premultiply(pixel[2]),
-                premultiply(pixel[1]),
-                premultiply(pixel[0]),
-                pixel[3],
-            ]);
+            pixel.swap(0, 2);
+            for value in &mut pixel[..3] {
+                *value = premultiply(*value);
+            }
         }
         Ok(Self {
             id,
@@ -1081,6 +1078,7 @@ pub enum NativeDrawCommand {
         points: [crate::Point; 3],
         fill: NativeDrawFill,
     },
+    /// The rectangle includes the entire one-pixel border, if present.
     RoundRect {
         rect: Rect,
         fill: NativeDrawFill,
@@ -1092,6 +1090,7 @@ pub enum NativeDrawCommand {
         fill: NativeDrawFill,
         radius: i32,
     },
+    /// The stroke is inside `rect`. The radius is measured at the outer edge.
     StyledRoundRect {
         rect: Rect,
         fill: NativeDrawFill,
@@ -1103,7 +1102,7 @@ pub enum NativeDrawCommand {
     #[cfg(feature = "password-box")]
     SecureText(NativeDrawSecureTextCommand),
     Icon(NativeDrawIconCommand),
-    #[cfg(feature = "custom-icons")]
+    #[cfg(feature = "static-icons")]
     VectorIcon(crate::NativeDrawVectorIcon),
     Image(NativeDrawImageCommand),
     PushClip {
@@ -1112,7 +1111,75 @@ pub enum NativeDrawCommand {
     PopClip,
 }
 
+/// One path in layout coordinates, before any host-specific scale or origin.
+/// Backend pens straddle this path. Preserve half pixels for odd pen widths.
+#[derive(Debug, Clone, Copy)]
+#[allow(dead_code)]
+pub(crate) struct RoundedRectPaint {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    pub radius: f64,
+    pub fill: NativeDrawFill,
+    pub stroke: Option<(NativeDrawFill, i32)>,
+}
+
 impl NativeDrawCommand {
+    #[allow(dead_code)]
+    pub(crate) fn rounded_rect_paint(&self) -> Option<RoundedRectPaint> {
+        let (rect, radius, mut fill, stroke) = match *self {
+            Self::RoundRect {
+                rect,
+                radius,
+                fill,
+                stroke,
+            } => (rect, radius, fill, stroke.map(|color| (color, 1))),
+            Self::StyledRoundRect {
+                rect,
+                radius,
+                fill,
+                stroke,
+                width,
+            } => (rect, radius, fill, Some((stroke, width.max(1)))),
+            Self::RoundFill { rect, radius, fill } => (rect, radius, fill, None),
+            _ => return None,
+        };
+        let short = rect.width.min(rect.height);
+        if short <= 0 {
+            return None;
+        }
+        let stroke = stroke.filter(|(color, _)| {
+            *color != fill
+                && !matches!(
+                    color,
+                    NativeDrawFill::Color(Color { a: 0, .. })
+                        | NativeDrawFill::RoleWithAlpha { alpha: 0, .. }
+                        | NativeDrawFill::RoleOverride { alpha: 0, .. }
+                )
+        });
+        // A border that consumes the whole interior is a solid silhouette.
+        // A zero-width path would otherwise disappear on some backends.
+        let stroke = match stroke {
+            Some((color, width)) if width.saturating_mul(2) >= short => {
+                fill = color;
+                None
+            }
+            other => other,
+        };
+        let inset = stroke.map_or(0.0, |(_, w)| f64::from(w) * 0.5);
+        let radius = f64::from(radius.max(0)).min(f64::from(short) * 0.5);
+        Some(RoundedRectPaint {
+            x: f64::from(rect.x) + inset,
+            y: f64::from(rect.y) + inset,
+            width: f64::from(rect.width) - 2.0 * inset,
+            height: f64::from(rect.height) - 2.0 * inset,
+            radius: (radius - inset).max(0.0),
+            fill,
+            stroke,
+        })
+    }
+
     pub const fn operation(&self) -> NativeDrawCommandOperation {
         match self {
             Self::FillRect { .. } => NativeDrawCommandOperation::FillRect,
@@ -1126,7 +1193,7 @@ impl NativeDrawCommand {
             #[cfg(feature = "password-box")]
             Self::SecureText(_) => NativeDrawCommandOperation::DrawText,
             Self::Icon(_) => NativeDrawCommandOperation::DrawIcon,
-            #[cfg(feature = "custom-icons")]
+            #[cfg(feature = "static-icons")]
             Self::VectorIcon(_) => NativeDrawCommandOperation::DrawIcon,
             Self::Image(_) => NativeDrawCommandOperation::DrawImage,
             Self::PushClip { .. } => NativeDrawCommandOperation::PushClip,
@@ -1318,7 +1385,7 @@ pub trait NativeDrawCommandSink {
 impl NativeDrawCommand {
     /// A conservative rectangle containing every pixel this command can
     /// touch, or `None` for clip changes, which affect all later commands.
-    #[cfg_attr(not(all(windows, feature = "windows-win32")), allow(dead_code))]
+    #[cfg_attr(not(all(windows, feature = "windows-host")), allow(dead_code))]
     pub(crate) fn paint_bounds(&self) -> Option<Rect> {
         let bounds = match self {
             Self::FillRect { rect, .. } => *rect,
@@ -1345,7 +1412,7 @@ impl NativeDrawCommand {
             #[cfg(feature = "password-box")]
             Self::SecureText(command) => inflate_rect(command.bounds, 1),
             Self::Icon(command) => inflate_rect(command.bounds, 1),
-            #[cfg(feature = "custom-icons")]
+            #[cfg(feature = "static-icons")]
             Self::VectorIcon(command) => inflate_rect(command.bounds, 1),
             Self::Image(command) => command.bounds,
             Self::PushClip { .. } | Self::PopClip => return None,
@@ -1356,7 +1423,7 @@ impl NativeDrawCommand {
     /// Whether two commands produce the same pixels. Image frames compare by
     /// identity, never by decoded content, so equal-looking frames from
     /// different decodes count as a change.
-    #[cfg_attr(not(all(windows, feature = "windows-win32")), allow(dead_code))]
+    #[cfg_attr(not(all(windows, feature = "windows-host")), allow(dead_code))]
     fn paints_same_as(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Image(left), Self::Image(right)) => {
@@ -1371,7 +1438,7 @@ impl NativeDrawCommand {
 }
 
 impl ZsImageFrame {
-    #[cfg_attr(not(all(windows, feature = "windows-win32")), allow(dead_code))]
+    #[cfg_attr(not(all(windows, feature = "windows-host")), allow(dead_code))]
     pub(crate) fn is_same_frame(&self, other: &Self) -> bool {
         self.id == other.id
             && self.width == other.width
@@ -1382,11 +1449,11 @@ impl ZsImageFrame {
 
 /// The surface area whose pixels can differ after replacing one plan with
 /// another.
-#[cfg_attr(not(all(windows, feature = "windows-win32")), allow(dead_code))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(all(windows, feature = "windows-host")), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum NativeDrawPlanDamage {
     Unchanged,
-    Area(Rect),
+    Areas(Vec<Rect>),
     Full,
 }
 
@@ -1394,7 +1461,7 @@ pub(crate) enum NativeDrawPlanDamage {
 /// Insertions and removals damage their old/new footprints. A changed middle
 /// span is repainted in scene order, including unchanged intersecting content.
 /// Theme, typography, native surfaces and malformed clips retain full repaint.
-#[cfg_attr(not(all(windows, feature = "windows-win32")), allow(dead_code))]
+#[cfg_attr(not(all(windows, feature = "windows-host")), allow(dead_code))]
 pub(crate) fn native_draw_plan_damage(
     previous: &NativeDrawPlan,
     next: &NativeDrawPlan,
@@ -1439,14 +1506,47 @@ pub(crate) fn native_draw_plan_damage(
         .zip(after[prefix..].iter().rev())
         .take_while(|(a, b)| same(a, b))
         .count();
-    let mut area: Option<Rect> = None;
-    for record in before[prefix..before.len() - suffix]
-        .iter()
-        .chain(&after[prefix..after.len() - suffix])
-    {
-        area = Some(area.map_or(record.bounds, |area| union_rect(area, record.bounds)));
+    let mut before = &before[prefix..before.len() - suffix];
+    let mut after = &after[prefix..after.len() - suffix];
+    let mut areas = Vec::new();
+    while let (Some(old), Some(new)) = (before.first(), after.first()) {
+        if !same(old, new) {
+            // Resynchronize around local insertions/deletions. Every skipped
+            // command contributes its own footprint, including on reorders.
+            const LOOKAHEAD: usize = 8;
+            if before.len() != after.len() {
+                if let Some(i) = after
+                    .iter()
+                    .take(LOOKAHEAD)
+                    .position(|candidate| same(old, candidate))
+                {
+                    areas.extend(after[..i].iter().map(|record| record.bounds));
+                    after = &after[i..];
+                    continue;
+                }
+                if let Some(i) = before
+                    .iter()
+                    .take(LOOKAHEAD)
+                    .position(|candidate| same(candidate, new))
+                {
+                    areas.extend(before[..i].iter().map(|record| record.bounds));
+                    before = &before[i..];
+                    continue;
+                }
+            }
+            areas.extend([old.bounds, new.bounds]);
+        }
+        before = &before[1..];
+        after = &after[1..];
     }
-    area.map_or(NativeDrawPlanDamage::Unchanged, NativeDrawPlanDamage::Area)
+    areas.extend(before.iter().chain(after).map(|record| record.bounds));
+    areas.sort_unstable_by_key(|r| (r.y, r.x, r.height, r.width));
+    areas.dedup();
+    if areas.is_empty() {
+        NativeDrawPlanDamage::Unchanged
+    } else {
+        NativeDrawPlanDamage::Areas(areas)
+    }
 }
 
 struct DamageCommand<'a> {
@@ -1506,7 +1606,7 @@ fn damage_commands(plan: &NativeDrawPlan) -> Option<Vec<DamageCommand<'_>>> {
     clips.is_empty().then_some(visible)
 }
 
-#[cfg_attr(not(all(windows, feature = "windows-win32")), allow(dead_code))]
+#[cfg_attr(not(all(windows, feature = "windows-host")), allow(dead_code))]
 pub(crate) const fn rects_intersect(left: Rect, right: Rect) -> bool {
     left.x < right.x.saturating_add(right.width)
         && right.x < left.x.saturating_add(left.width)
@@ -1514,7 +1614,7 @@ pub(crate) const fn rects_intersect(left: Rect, right: Rect) -> bool {
         && right.y < left.y.saturating_add(left.height)
 }
 
-#[cfg_attr(not(all(windows, feature = "windows-win32")), allow(dead_code))]
+#[cfg_attr(not(all(windows, feature = "windows-host")), allow(dead_code))]
 fn inflate_rect(rect: Rect, amount: i32) -> Rect {
     Rect {
         x: rect.x.saturating_sub(amount),
@@ -1524,29 +1624,62 @@ fn inflate_rect(rect: Rect, amount: i32) -> Rect {
     }
 }
 
-#[cfg_attr(not(all(windows, feature = "windows-win32")), allow(dead_code))]
-fn union_rect(left: Rect, right: Rect) -> Rect {
-    let x = left.x.min(right.x);
-    let y = left.y.min(right.y);
-    let right_edge = left
-        .x
-        .saturating_add(left.width)
-        .max(right.x.saturating_add(right.width));
-    let bottom_edge = left
-        .y
-        .saturating_add(left.height)
-        .max(right.y.saturating_add(right.height));
-    Rect {
-        x,
-        y,
-        width: right_edge.saturating_sub(x),
-        height: bottom_edge.saturating_sub(y),
-    }
-}
-
 #[cfg(test)]
 mod draw_command_tests {
     use super::*;
+
+    #[test]
+    fn rounded_border_path_preserves_half_pixels_and_collapsed_controls() {
+        let rect = Rect {
+            x: -5,
+            y: 3,
+            width: 33,
+            height: 15,
+        };
+        let fill = NativeDrawFill::Role(ColorRole::Control);
+        let stroke = NativeDrawFill::Role(ColorRole::Accent);
+        let outline = |rect, width| {
+            NativeDrawCommand::StyledRoundRect {
+                rect,
+                fill,
+                stroke,
+                radius: 100,
+                width,
+            }
+            .rounded_rect_paint()
+        };
+        for width in [1, 2, 3, 4] {
+            let shape = outline(rect, width).unwrap();
+            let half = f64::from(width) / 2.0;
+            assert_eq!(shape.stroke, Some((stroke, width)));
+            assert_eq!((shape.x - half, shape.y - half), (-5.0, 3.0));
+            assert_eq!(shape.x + shape.width + half, 28.0);
+            assert_eq!(shape.y + shape.height + half, 18.0);
+            assert_eq!(shape.radius + half, 7.5);
+        }
+        let tiny = outline(Rect { width: 1, ..rect }, i32::MAX).unwrap();
+        assert_eq!(tiny.stroke, None);
+        assert_eq!(tiny.fill, stroke);
+        assert_eq!((tiny.width, tiny.radius), (1.0, 0.5));
+        assert!(outline(Rect { width: 0, ..rect }, 1).is_none());
+        assert!(outline(Rect { height: -1, ..rect }, 1).is_none());
+        let empty_border = NativeDrawCommand::RoundRect {
+            rect,
+            fill,
+            stroke: Some(NativeDrawFill::RoleWithAlpha {
+                role: ColorRole::Accent,
+                alpha: 0,
+            }),
+            radius: 0,
+        }
+        .rounded_rect_paint()
+        .unwrap();
+        assert!(empty_border.stroke.is_none());
+        assert_eq!(
+            (empty_border.x, empty_border.width, empty_border.radius),
+            (-5.0, 33.0, 0.0)
+        );
+    }
 
     #[derive(Default)]
     struct RecordingDrawSink {
@@ -1603,13 +1736,41 @@ mod draw_command_tests {
         );
         assert_eq!(
             native_draw_plan_damage(&previous, &next),
-            NativeDrawPlanDamage::Area(Rect {
-                x: 19,
-                y: 39,
-                width: 92,
-                height: 42,
-            })
+            NativeDrawPlanDamage::Areas(vec![
+                Rect {
+                    x: 19,
+                    y: 39,
+                    width: 82,
+                    height: 22,
+                },
+                Rect {
+                    x: 29,
+                    y: 59,
+                    width: 82,
+                    height: 22
+                }
+            ])
         );
+    }
+
+    #[test]
+    fn sparse_edits_leave_the_unchanged_space_between_them_clean() {
+        let middle = background();
+        let before =
+            NativeDrawPlan::new([text_at("A", 2, 5), middle.clone(), text_at("B", 300, 200)]);
+        let after = NativeDrawPlan::new([
+            text_at("a", 2, 5),
+            text_at("+", 2, 30),
+            middle,
+            text_at("b", 300, 200),
+        ]);
+        let NativeDrawPlanDamage::Areas(dirty) = native_draw_plan_damage(&before, &after) else {
+            panic!("expected sparse damage")
+        };
+        assert_eq!(dirty.len(), 3);
+        assert!(!dirty
+            .iter()
+            .any(|r| r.contains(crate::Point { x: 190, y: 100 })));
     }
 
     #[test]
@@ -1643,7 +1804,7 @@ mod draw_command_tests {
 
         assert!(matches!(
             native_draw_plan_damage(&previous, &longer),
-            NativeDrawPlanDamage::Area(_)
+            NativeDrawPlanDamage::Areas(_)
         ));
         assert_eq!(
             native_draw_plan_damage(&previous, &rethemed),
@@ -1668,12 +1829,12 @@ mod draw_command_tests {
         };
         let before = NativeDrawPlan::new([background()]);
         let after = NativeDrawPlan::new([background(), mark.clone()]);
-        let expected = NativeDrawPlanDamage::Area(Rect {
+        let expected = NativeDrawPlanDamage::Areas(vec![Rect {
             x: 20,
             y: 20,
             width: 10,
             height: 10,
-        });
+        }]);
         assert_eq!(native_draw_plan_damage(&before, &after), expected);
         assert_eq!(native_draw_plan_damage(&after, &before), expected);
         let clipped = NativeDrawPlan::new([
@@ -1690,12 +1851,12 @@ mod draw_command_tests {
         ]);
         assert_eq!(
             native_draw_plan_damage(&NativeDrawPlan::default(), &clipped),
-            NativeDrawPlanDamage::Area(Rect {
+            NativeDrawPlanDamage::Areas(vec![Rect {
                 x: 22,
                 y: 22,
                 width: 3,
                 height: 3
-            })
+            }])
         );
         assert_eq!(
             native_draw_plan_damage(&before, &NativeDrawPlan::new([NativeDrawCommand::PopClip])),
@@ -1734,7 +1895,7 @@ mod draw_command_tests {
         );
         assert_eq!(
             native_draw_plan_damage(&image(frame), &image(redecoded)),
-            NativeDrawPlanDamage::Area(rect)
+            NativeDrawPlanDamage::Areas(vec![rect])
         );
     }
 

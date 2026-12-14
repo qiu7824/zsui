@@ -430,7 +430,7 @@ pub fn zs_menu_flyout_native_draw_plan(
                 command,
                 ..
             } => {
-                #[cfg(feature = "custom-icons")]
+                #[cfg(feature = "static-icons")]
                 if !checked {
                     if let Some(source) = menu.icon_for_command(command) {
                         match source {

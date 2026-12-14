@@ -31,7 +31,7 @@ pub struct WindowSpec {
     #[serde(default)]
     pub native_hosts: crate::NativeHosts,
     /// Per-window native providers; runtime objects are never serialized.
-    #[cfg(all(windows, feature = "windows-win32", feature = "native-host"))]
+    #[cfg(all(windows, feature = "windows-host", feature = "native-host"))]
     #[serde(skip)]
     pub windows_hooks: Option<crate::windows_win32_host::interop::WindowsWindowHooks>,
     pub icon_path: Option<String>,
@@ -76,7 +76,7 @@ impl WindowSpec {
             global_hotkeys: Vec::new(),
             #[cfg(feature = "native-host")]
             native_hosts: crate::NativeHosts::default(),
-            #[cfg(all(windows, feature = "windows-win32", feature = "native-host"))]
+            #[cfg(all(windows, feature = "windows-host", feature = "native-host"))]
             windows_hooks: None,
             icon_path: None,
             menu: None,

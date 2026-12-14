@@ -43,10 +43,10 @@ history remain authoritative for implementation status.
 - A concise native-window entry is important, but it is only the bootstrap
   contract. The real objective is a complete native application loop.
 - Background and streaming work wakes a stateful UI through the cloneable
-  `InvalidationHandle`. Requests coalesce until the native UI thread rebuilds
-  and repaints once; applications must not insert a zero-size Video or another
-  visible node as a timer, and an idle window must not poll merely to discover
-  application-owned state changes.
+  `InvalidationHandle`. The host claims a pending rebuild at the start of
+  a native draw callback or view restoration. Updates arriving during the
+  rebuild request a subsequent frame. Commands wake independently, even while
+  hidden. An idle window needs no polling widget or application timer.
 - Controls and advanced capabilities should remain Cargo-feature selectable so
   unused surfaces and heavy dependencies can be omitted.
 - v0.2 additionally requires a versioned semantic UI document, typed binding
@@ -83,14 +83,25 @@ history remain authoritative for implementation status.
   validation. `zsui-uic check` consumes an application-exported binding schema;
   component availability remains tied to Cargo features and the framework
   component catalog.
-- Typography is a framework contract, not a Demo detail. The default Win32 host
-  uses the ZSUI HarfRust/Swash engine and the installed Segoe UI Variable Small,
+- Typography is a framework contract. The default Win32 host uses system
+  DirectWrite and the installed Segoe UI Variable Small,
   Text and Display optical families; CJK and complex scripts resolve through
   per-glyph system-font fallback, with classic Segoe UI for older systems.
   AppKit and GTK similarly resolve their host system families. `text` and
   `styled_text` keep Demo code on semantic `TextRole` values, while the shared
   `resolve_semantic_text_style` path supplies the same family, metrics,
   weight and layout flags to every native renderer.
+- `windows-host` provides the HWND and buffered paint foundation. `window`
+  and `windows-win32` select DirectWrite. Keep `windows-rust-text` available
+  as an explicit override. Default Windows applications should not pull in
+  the portable font engine. A fixed monochrome icon can ship through
+  `static-icons` without the runtime SVG or path stack. `path-icons` accepts
+  typed geometry and `custom-icons` keeps dynamic SVG compatibility.
+- State owners may suppress redundant worker wakes with `publish_if_changed`.
+  Releasing hidden views is opt-in. Preserve compatible editor positions
+  and uncontrolled scroll offsets by stable ID without keeping old scene
+  trees, sensitive input, IME data or undo journals. Applications own any
+  decoded-image cache and choose its byte budget.
 - Slider accessibility is derived from the same `SliderRange` used by layout,
   paint, pointer and keyboard input. The shared semantic node distinguishes
   passive read-only ranges from adjustable ranges and carries normalized small
@@ -468,8 +479,12 @@ history remain authoritative for implementation status.
   select-all/paste policy with no retained sensitive undo history; copy/cut
   and undo/redo commands are consumed without clipboard access. Platform hosts map the exact
   primary A/C/V/X/Z chords once: Control on Windows/Linux and Command on macOS.
-  Cut/copy/paste require the optional `clipboard` feature and use target-native
-  clipboard services; examples do not call platform clipboard APIs directly.
+  Desktop text input includes plain-text editing shortcuts even in a trimmed
+  build. The default `clipboard` feature adds the direct text/image service.
+  File lists remain opt-in. Applications keep platform clipboard APIs private
+  to the framework. Under automatic layout, unconstrained text and password
+  fields take the available column width or unallocated row space. Keep their
+  geometry stable as their values change.
 - Shared multiline editors default to `TextWrap::Word` and accept runtime
   `ViewNode::text_wrap(...)` configuration; single-line TextBox remains
   `NoWrap`. Rendering, caret placement, selection rectangles and pointer hit
@@ -769,8 +784,9 @@ history remain authoritative for implementation status.
   only the old and new bounds of changed commands (`native_draw_plan_damage`);
   an update that fits in one band of the UI thread's 512 KiB top-down DIB is
   composed there and presented with one `BitBlt`, and taller updates use an
-  update-sized uxtheme buffered paint. The band lends its pixels to buffered
-  Rust text and is released after one second without painting. Never split
+  update-sized uxtheme buffered paint. The optional Rust renderer borrows
+  band pixels. DirectWrite uses a bounded internal tile. The band is released
+  after one second without painting. Never split
   one update across several presentations: paired run `40445169295` showed
   band-split presentation tearing (12 vs 2 and 7 vs 0 torn frames), restore
   p95 rising from 31.7 to 44.3 ms and +490 KiB while hidden. Paired run
@@ -1132,8 +1148,8 @@ history remain authoritative for implementation status.
   clipping the second line.
 - The complete component acceptance surface is the optional
   `component-gallery-demo` profile. It intentionally enables `all-widgets` and
-  native smoke support, while the default build remains `window`, `button` and
-  `label`. Its five pages and target screenshots validate the framework; they
+  native smoke support. The default build includes `window`, `button`, `label`
+  and `clipboard`. Its five pages and target screenshots validate the framework; they
   do not change component readiness or make contract-only families complete.
 - A stateful View is built once before the first frame. Client-size or DPI-only
   changes relayout the existing tree; only state updates and explicit refresh
@@ -1510,7 +1526,7 @@ history remain authoritative for implementation status.
   accessibility tree-grid providers, large-table virtualization and AppKit/GTK
   target smoke remain readiness gaps.
 - Every new component remains opt-in through its own Cargo feature. Default
-  features stay `window`, `button` and `label`; `all-widgets`/`full` are explicit
+  features are `window`, `button`, `label` and `clipboard`. `all-widgets`/`full` are explicit
   profile choices and must not become implicit dependencies of component APIs.
   The internal `text-input-core` feature owns Unicode segmentation for text-
   capable controls. Non-text `widgets-input` slices such as CheckBox must not
@@ -1616,17 +1632,14 @@ history remain authoritative for implementation status.
   `windows-text-proof`, which are framework-development/CI features and must
   never enter ordinary application or release bundles.
 - The current Windows multi-font oracle contains 66 cases: 61 meet geometry
-  tolerance and 61 have exact face/glyph identity. The retained Windows metric
+  tolerance and 62 have exact face/glyph identity. The retained Windows metric
   policy derives mixed-script and RTL GPOS reconciliation from OpenType tables,
   keeps one baseline phase per source paragraph, restores wrap-separating ASCII
   spaces for caret/selection identity, and carries visible-glyph synthetic bold
   through advances, rasterization and cache keys. All non-emoji single-family
-  script corpora now pass; five weighted emoji and mixed semibold cases remain
-  because DirectWrite and fontdb choose different physical fallback faces.
-  `windows-win32` now selects `windows-rust-text`; GDI remains only the bounded
-  runtime fallback and DirectWrite remains a proof oracle. The five weighted
-  emoji/mixed-semibold deviations stay explicit release gaps until the full
-  matrix is stable.
+  script corpora pass. Four cases differ in font fallback, and a bold emoji
+  case differs in glyph position. These remain explicit gaps for the optional
+  Rust renderer. DirectWrite supplies the independent one-bitmap reference.
 - Windows Rust text must look like the system's ClearType text, not merely
   share its geometry. Subpixel masks sample the physical stripe order chosen by
   the user's font-smoothing settings (zeno's `Format::Subpixel` is BGR-ordered

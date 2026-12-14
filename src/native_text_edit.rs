@@ -111,35 +111,6 @@ pub(crate) struct NativeTextEditResult {
     pub selection_changed: bool,
 }
 
-#[cfg(feature = "text-input-core")]
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum NativeTextHistoryValue {
-    Plain(String),
-    #[cfg(feature = "password-box")]
-    Secure(Zeroizing<String>),
-}
-
-#[cfg(feature = "text-input-core")]
-impl NativeTextHistoryValue {
-    fn new(value: &str, secure: bool) -> Self {
-        #[cfg(feature = "password-box")]
-        if secure {
-            return Self::Secure(Zeroizing::new(value.to_string()));
-        }
-        #[cfg(not(feature = "password-box"))]
-        let _ = secure;
-        Self::Plain(value.to_string())
-    }
-
-    fn as_str(&self) -> &str {
-        match self {
-            Self::Plain(value) => value,
-            #[cfg(feature = "password-box")]
-            Self::Secure(value) => value.as_str(),
-        }
-    }
-}
-
 /// One host edit transaction; strings contain only the changed grapheme span.
 #[cfg(feature = "text-input-core")]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -338,7 +309,7 @@ pub(crate) struct NativeTextCommandResult {
 #[cfg(all(
     feature = "text-input-core",
     any(
-        all(target_os = "windows", feature = "windows-win32"),
+        all(target_os = "windows", feature = "windows-host"),
         all(target_os = "macos", feature = "macos-appkit"),
         all(
             target_os = "linux",
@@ -363,7 +334,7 @@ pub(crate) fn text_edit_command_for_shortcut_character(
 #[cfg(all(
     feature = "text-input-core",
     any(
-        all(windows, feature = "windows-win32"),
+        all(windows, feature = "windows-host"),
         all(target_os = "macos", feature = "macos-appkit"),
         all(
             target_os = "linux",
@@ -387,14 +358,14 @@ pub(crate) fn text_edit_command_for_shortcut(
 #[cfg(feature = "text-input-core")]
 pub(crate) fn apply_text_edit_command(
     command: ZsTextEditCommand,
-    capabilities: crate::view::ViewTextEditCapabilities,
-    secure: bool,
+    descriptor: crate::view::ViewEditableTextDescriptor,
     widget: WidgetId,
     value: &mut String,
     selection: &mut NativeTextSelection,
     history: &mut NativeTextHistory,
     clipboard: &mut impl ClipboardService,
 ) -> ZsuiResult<NativeTextCommandResult> {
+    let secure = descriptor.secure;
     if secure {
         *history = NativeTextHistory::default();
     }
@@ -403,11 +374,13 @@ pub(crate) fn apply_text_edit_command(
         handled: true,
         ..NativeTextCommandResult::default()
     };
-    if !capabilities.allows(command) {
+    if !descriptor.capabilities.allows(command) {
         return Ok(result);
     }
-    let before_value = NativeTextHistoryValue::new(value, secure);
     let before_selection = *selection;
+    // Only a successful, undoable edit needs a before-image. Copy, Select
+    // All and a clipboard without text must not clone a whole document.
+    let mut before_value = None;
 
     match command {
         ZsTextEditCommand::Undo | ZsTextEditCommand::Redo => {
@@ -417,6 +390,7 @@ pub(crate) fn apply_text_edit_command(
                 history.undo(widget, value, secure)
             };
             if let Some((next_value, next_selection)) = change {
+                result.text_changed = *value != next_value;
                 *value = next_value;
                 *selection = next_selection.clamp(value);
                 result.undo_applied = command == ZsTextEditCommand::Undo;
@@ -427,15 +401,8 @@ pub(crate) fn apply_text_edit_command(
             if let Some(selected) = selected_text(value, *selection) {
                 clipboard.write_clipboard(&ClipboardData::text(selected))?;
                 result.clipboard_write = true;
-                delete_selection(value, selection);
-                history.record_text_change(
-                    widget,
-                    before_value.as_str(),
-                    before_selection,
-                    value,
-                    *selection,
-                    secure,
-                );
+                before_value = (!secure).then(|| value.clone());
+                result.text_changed = delete_selection(value, selection).text_changed;
             }
         }
         ZsTextEditCommand::Copy => {
@@ -448,17 +415,13 @@ pub(crate) fn apply_text_edit_command(
             result.clipboard_read = true;
             if let Some(ClipboardData::Text(text)) = clipboard.read_clipboard()? {
                 #[cfg(feature = "password-box")]
-                let text = Zeroizing::new(text);
+                let mut text = Zeroizing::new(text);
+                #[cfg(not(feature = "password-box"))]
+                let mut text = text;
+                normalize_pasted_text(&mut text, descriptor.multiline);
                 if !text.is_empty() {
-                    insert_text(value, selection, &text);
-                    history.record_text_change(
-                        widget,
-                        before_value.as_str(),
-                        before_selection,
-                        value,
-                        *selection,
-                        secure,
-                    );
+                    before_value = (!secure).then(|| value.clone());
+                    result.text_changed = insert_text(value, selection, &text).text_changed;
                 }
             }
         }
@@ -470,9 +433,41 @@ pub(crate) fn apply_text_edit_command(
         }
     }
 
-    result.text_changed = value != before_value.as_str();
+    if let Some(before) = before_value {
+        history.record_text_change(widget, &before, before_selection, value, *selection, secure);
+    }
     result.selection_changed = *selection != before_selection;
     Ok(result)
+}
+
+/// Treat clipboard bytes as data, never as editing keystrokes. Normalize
+/// before replacing a selection so an empty paste cannot delete it and one
+/// paste produces one history entry. Passwords use the in-place path.
+#[cfg(feature = "text-input-core")]
+fn normalize_pasted_text(text: &mut String, multiline: bool) {
+    if !multiline {
+        text.retain(|ch| !ch.is_control() && !matches!(ch, '\u{2028}' | '\u{2029}'));
+        return;
+    }
+    if !text.contains(['\r', '\u{85}', '\u{2028}', '\u{2029}']) {
+        text.retain(|ch| matches!(ch, '\n' | '\t') || !ch.is_control());
+        return;
+    }
+    let mut normalized = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' => {
+                chars.next_if_eq(&'\n');
+                normalized.push('\n');
+            }
+            '\n' | '\u{85}' | '\u{2028}' | '\u{2029}' => normalized.push('\n'),
+            '\t' => normalized.push('\t'),
+            ch if !ch.is_control() => normalized.push(ch),
+            _ => {}
+        }
+    }
+    *text = normalized;
 }
 
 #[cfg(feature = "text-input-core")]
@@ -959,7 +954,7 @@ mod tests {
     #[cfg(all(
         feature = "text-input-core",
         any(
-            all(target_os = "windows", feature = "windows-win32"),
+            all(target_os = "windows", feature = "windows-host"),
             all(target_os = "macos", feature = "macos-appkit"),
             all(
                 target_os = "linux",
@@ -1009,8 +1004,7 @@ mod tests {
 
         let copied = apply_text_edit_command(
             ZsTextEditCommand::Copy,
-            crate::view::ViewTextEditCapabilities::PLAIN,
-            false,
+            crate::view::ViewEditableTextDescriptor::plain_text_changed(),
             widget,
             &mut value,
             &mut selection,
@@ -1023,8 +1017,7 @@ mod tests {
 
         let cut = apply_text_edit_command(
             ZsTextEditCommand::Cut,
-            crate::view::ViewTextEditCapabilities::PLAIN,
-            false,
+            crate::view::ViewEditableTextDescriptor::plain_text_changed(),
             widget,
             &mut value,
             &mut selection,
@@ -1038,8 +1031,7 @@ mod tests {
 
         let undone = apply_text_edit_command(
             ZsTextEditCommand::Undo,
-            crate::view::ViewTextEditCapabilities::PLAIN,
-            false,
+            crate::view::ViewEditableTextDescriptor::plain_text_changed(),
             widget,
             &mut value,
             &mut selection,
@@ -1054,8 +1046,7 @@ mod tests {
 
         let redone = apply_text_edit_command(
             ZsTextEditCommand::Redo,
-            crate::view::ViewTextEditCapabilities::PLAIN,
-            false,
+            crate::view::ViewEditableTextDescriptor::plain_text_changed(),
             widget,
             &mut value,
             &mut selection,
@@ -1069,8 +1060,7 @@ mod tests {
         assert_eq!(selection, NativeTextSelection::collapsed(1));
         apply_text_edit_command(
             ZsTextEditCommand::Undo,
-            crate::view::ViewTextEditCapabilities::PLAIN,
-            false,
+            crate::view::ViewEditableTextDescriptor::plain_text_changed(),
             widget,
             &mut value,
             &mut selection,
@@ -1082,8 +1072,7 @@ mod tests {
         clipboard.value = Some(ClipboardData::text("🙂"));
         let pasted = apply_text_edit_command(
             ZsTextEditCommand::Paste,
-            crate::view::ViewTextEditCapabilities::PLAIN,
-            false,
+            crate::view::ViewEditableTextDescriptor::plain_text_changed(),
             widget,
             &mut value,
             &mut selection,
@@ -1096,8 +1085,7 @@ mod tests {
 
         let selected = apply_text_edit_command(
             ZsTextEditCommand::SelectAll,
-            crate::view::ViewTextEditCapabilities::PLAIN,
-            false,
+            crate::view::ViewEditableTextDescriptor::plain_text_changed(),
             widget,
             &mut value,
             &mut selection,
@@ -1107,6 +1095,96 @@ mod tests {
         .unwrap();
         assert!(selected.selection_changed);
         assert_eq!(selection.ordered(), (0, 3));
+    }
+
+    #[cfg(feature = "textbox")]
+    #[test]
+    fn paste_uses_editor_line_policy_and_restores_the_selected_range_in_one_undo() {
+        for (multiline, inserted) in [
+            (false, "甲乙👩‍💻e\u{301}丙丁"),
+            (true, "甲\n乙\n👩‍💻\ne\u{301}\t丙\n丁"),
+        ] {
+            let editor = crate::view::ViewEditableTextDescriptor::textbox(multiline);
+            let widget = WidgetId::new(11);
+            let mut value = "A原文Z".to_owned();
+            let original = NativeTextSelection {
+                anchor: 3,
+                caret: 1,
+            };
+            let mut selection = original;
+            let mut history = NativeTextHistory::default();
+            let mut clipboard = TestClipboard {
+                value: Some(ClipboardData::text(
+                    "甲\r\n乙\r👩‍💻\ne\u{301}\t丙\u{2028}丁\u{8}\u{7f}",
+                )),
+            };
+            let pasted = apply_text_edit_command(
+                ZsTextEditCommand::Paste,
+                editor,
+                widget,
+                &mut value,
+                &mut selection,
+                &mut history,
+                &mut clipboard,
+            )
+            .unwrap();
+            assert!(pasted.text_changed && pasted.clipboard_read);
+            assert_eq!(value, format!("A{inserted}Z"));
+            assert_eq!(
+                selection,
+                NativeTextSelection::collapsed(1 + inserted.chars().count())
+            );
+            assert_eq!(history.undo.len(), 1);
+            let undone = apply_text_edit_command(
+                ZsTextEditCommand::Undo,
+                editor,
+                widget,
+                &mut value,
+                &mut selection,
+                &mut history,
+                &mut clipboard,
+            )
+            .unwrap();
+            assert!(undone.undo_applied);
+            assert_eq!(value, "A原文Z");
+            assert_eq!(selection, original);
+            assert!(history.undo.is_empty());
+        }
+    }
+
+    #[cfg(feature = "text-input-core")]
+    #[test]
+    fn paste_without_usable_text_preserves_value_selection_and_history() {
+        for item in [
+            None,
+            Some(ClipboardData::Empty),
+            Some(ClipboardData::text("")),
+            Some(ClipboardData::text("\r\n\t\u{8}\u{7f}\u{2029}")),
+            Some(ClipboardData::image_rgba(1, 1, vec![0, 0, 0, 255]).unwrap()),
+        ] {
+            let mut value = "保留原文".to_owned();
+            let original = NativeTextSelection {
+                anchor: 1,
+                caret: 3,
+            };
+            let mut selection = original;
+            let mut history = NativeTextHistory::default();
+            let result = apply_text_edit_command(
+                ZsTextEditCommand::Paste,
+                crate::view::ViewEditableTextDescriptor::plain_text_changed(),
+                WidgetId::new(12),
+                &mut value,
+                &mut selection,
+                &mut history,
+                &mut TestClipboard { value: item },
+            )
+            .unwrap();
+            assert!(result.handled && result.clipboard_read);
+            assert!(!result.text_changed && !result.selection_changed);
+            assert_eq!(value, "保留原文");
+            assert_eq!(selection, original);
+            assert!(history.undo.is_empty() && history.redo.is_empty());
+        }
     }
 
     #[test]
@@ -1122,12 +1200,11 @@ mod tests {
         let mut clipboard = TestClipboard {
             value: Some(ClipboardData::text("next🙂")),
         };
-        let protected = crate::view::ViewTextEditCapabilities::PROTECTED;
+        let protected = crate::view::ViewEditableTextDescriptor::password();
 
         let copied = apply_text_edit_command(
             ZsTextEditCommand::Copy,
             protected,
-            true,
             widget,
             &mut value,
             &mut selection,
@@ -1142,7 +1219,6 @@ mod tests {
         let pasted = apply_text_edit_command(
             ZsTextEditCommand::Paste,
             protected,
-            true,
             widget,
             &mut value,
             &mut selection,
@@ -1158,7 +1234,6 @@ mod tests {
         let undone = apply_text_edit_command(
             ZsTextEditCommand::Undo,
             protected,
-            true,
             widget,
             &mut value,
             &mut selection,

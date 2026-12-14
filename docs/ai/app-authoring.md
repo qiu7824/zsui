@@ -101,10 +101,51 @@ and behavior without forcing their default appearance onto the design.
 Keep source-content, layout/ink metrics, text fallback and raster differences
 distinct when diagnosing a visual problem.
 
+### Choosing behavior for custom content
+
+Decide what receives focus and which message it emits before laying out the
+visual children. These builders are available in the current source tree through
+`zsui::prelude`. Check the version in the consuming application before use.
+
+| Intent | Stable Rust entry | What to verify |
+| --- | --- | --- |
+| One action with a custom face | `pressable(name, content)?` with `button` | Add padding or a minimum size. Check pointer, Tab, Enter, Space, visible focus and disabled state. |
+| One action with the platform button surface | `button_with_content(name, content)?` with `button` | Supply the accessible name separately. Only the content is visible inside the button. |
+| Select a row by identity | `selectable_list(rows, selected, Msg::Select)?` with `list` | Give each direct row a stable `WidgetId`. Reorder the rows and check that selection follows the ID. |
+| Edit text with a custom surface | `textbox(value).on_change(Msg::Edit)` with `textbox` | Keep the native editor and verify selection, IME composition and the caret after styling. |
+
+For a single action, build a decorative subtree from rows, columns, text,
+icons, images or passive drawing. Place independent actions beside the owner.
+The builders reject nested controls, scrolling and lazy content. Put the
+tooltip, state styles and accessibility on the owner. Wrap the whole action
+in `memoized_by` when its dependencies are explicit.
+
+```rust
+use zsui::prelude::*;
+
+#[derive(Clone)]
+enum Msg { Save }
+
+fn save_action() -> Result<Element<Msg>, Error> {
+    let content = column([text("Save"), text("Keep current changes")]);
+    let button = typed::pressable("Save", content)?
+        .pressed_scale(0.98)?
+        .on_click(Msg::Save);
+    let action: Element<Msg> = button.into();
+    Ok(action.padding(Dp::new(12.0))
+        .background(ThemeColorToken::SurfaceRaised)
+        .radius(Dp::new(8.0)))
+}
+```
+
+This example uses `button,label`. The pressed transform changes paint only.
+Keep the same action ID and hit target across visual states.
+
 ## Feature selection
 
-Start with `default-features = false` and enable only the controls used by the
-view. Do not enable `full`, `all-widgets`, `settings`,
+Cargo defaults include `window`, `button`, `label` and `clipboard`. For trimmed
+builds set `default-features = false` and select the controls and services used
+by the application. Do not enable `full`, `all-widgets`, `settings`,
 `document-shell`, `ui-viewer` or a Gallery feature unless the selected surface
 requires it.
 
@@ -176,6 +217,13 @@ cross-axis width to its children. Native control and text minimums remain hard
 floors: choose a suitable minimum window width or a vertical composition when
 the controls cannot fit side by side.
 
+Under `Align::Auto`, a text or password field fills the available column width.
+In a row without explicit flex children, unconstrained fields share spare width.
+Use `.width(...)`, `.max_width(...)` or explicit column alignment for a compact
+field. Do not resize the field on every edit. Plain-text copy, cut and paste
+come with desktop text input. Passwords allow pasting and block copy and cut.
+Keep `clipboard` for direct application text or image transfers.
+
 `.padding_xy(horizontal, vertical)` and
 `.padding_sides(left, top, right, bottom)` provide logical-unit inner spacing.
 The most recent padding modifier wins, including `.padding(uniform)`.
@@ -193,9 +241,13 @@ offset; an explicit `.scroll_y(Dp::new(0.0))` resets it on each rebuild.
 Both modes clamp after content shrinkage or viewport resize. `auto_scroll_y()`
 remains available for a container that should scroll only when it overflows.
 
-Background work calls `UiInvalidationHandle::request_rebuild()` after updating
-application-owned state. Requests made before window binding remain pending;
-no startup delay or synthetic pointer event is required. With `window-chrome`,
+For a stream, attach one stable `InvalidationHandle` to the stateful window.
+Publish the latest application-owned state, release its lock, then call
+`request_rebuild()`. A return value of `false` while pending means the next
+frame already covers the change. Preserve every required item in application
+state. Only repaint requests are merged. Requests made before binding survive
+startup. The [frame contract](../appearance-and-runtime.md#frame-scheduling)
+covers late writes, suspension and command delivery. With `window-chrome`,
 call `AppCx::try_window_command` with `ZsWindowCommand::Hide` or
 `ZsWindowCommand::Show`; hosts execute the request after releasing UI state
 locks. Worker and tray

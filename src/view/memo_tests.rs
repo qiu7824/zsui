@@ -2,6 +2,118 @@ use super::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[test]
+fn data_dependencies_rebuild_one_sibling_and_relayout_only_when_required() {
+    let builds = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]);
+    let tree = {
+        let builds = builds.clone();
+        move |state: &(String, bool)| {
+            let left = builds.clone();
+            let right = builds.clone();
+            row([
+                memoized_by(WidgetId(31), state.0.clone(), move |title| {
+                    left[0].fetch_add(1, Ordering::Relaxed);
+                    crate::text(title.clone())
+                })
+                .width(Dp::new(100.0)),
+                memoized_by(WidgetId(32), state.1, move |flag| {
+                    right[1].fetch_add(1, Ordering::Relaxed);
+                    crate::text(flag.to_string())
+                }),
+            ])
+        }
+    };
+    let bounds = Rect {
+        x: 0,
+        y: 0,
+        width: 400,
+        height: 80,
+    };
+    let runtime = live_view_runtime_with_app_commands(
+        ("test".to_owned(), false),
+        tree,
+        |state, _: (), _| state.1 = !state.1,
+        |_| Some(()),
+        bounds,
+        Dpi::standard(),
+    );
+    let same = runtime.refresh().work;
+    assert_eq!(same.reused_subtrees, 2);
+    assert_eq!(same.layout_nodes, 1);
+    assert_eq!(builds.each_ref().map(|n| n.load(Ordering::Relaxed)), [1, 1]);
+    let changed = runtime
+        .dispatch_app_command(&crate::Command::custom("toggle"))
+        .work;
+    assert_eq!(changed.reused_subtrees, 1);
+    assert!(changed.reused_layout_nodes > 0);
+    assert!(runtime
+        .draw_plan()
+        .commands
+        .iter()
+        .any(|cmd| matches!(cmd, NativeDrawCommand::Text(t) if t.text == "true")));
+    assert!(runtime.set_surface(
+        Rect {
+            width: 200,
+            ..bounds
+        },
+        Dpi::new(144.0)
+    ));
+    assert_eq!(builds.each_ref().map(|n| n.load(Ordering::Relaxed)), [1, 2]);
+    assert_eq!(
+        runtime
+            .draw_plan()
+            .commands
+            .iter()
+            .find_map(|cmd| match cmd {
+                NativeDrawCommand::Text(t) if t.text == "test" => Some(t.bounds.width),
+                _ => None,
+            }),
+        Some(150)
+    );
+}
+
+#[test]
+#[cfg(feature = "canvas")]
+fn equal_dependencies_skip_intrinsic_canvas_measurements_inside_a_stack() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let measured = calls.clone();
+    let runtime = live_view_runtime(
+        (),
+        move |_| {
+            let calls = measured.clone();
+            column([memoized_by(WidgetId(10), (), move |_| {
+                let calls = calls.clone();
+                crate::canvas_with(move |_| {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                    crate::ZsCanvasScene::new().with_extent_height(Dp::new(48.0))
+                })
+            })])
+        },
+        |_, _: (), _| {},
+        Rect {
+            x: 0,
+            y: 0,
+            width: 160,
+            height: 80,
+        },
+        Dpi::standard(),
+    );
+    let initial = calls.load(Ordering::Relaxed);
+    assert!(initial > 0);
+    assert_eq!(runtime.refresh().work.reused_subtrees, 1);
+    assert_eq!(calls.load(Ordering::Relaxed), initial);
+    runtime.set_surface(
+        Rect {
+            x: 0,
+            y: 0,
+            width: 120,
+            height: 80,
+        },
+        Dpi::standard(),
+    );
+    assert!(calls.load(Ordering::Relaxed) > initial);
+}
+
+#[test]
 fn retained_rebuild_paints_text_and_can_export_complete_geometry_after_live_layout() {
     let build = || {
         memoized(WidgetId(10), 1, || {

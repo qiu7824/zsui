@@ -5544,6 +5544,9 @@ mod tests {
 
         runtime.refresh();
         assert_eq!(text_y(runtime.draw_plan()), -44);
+        assert!(runtime.suspend());
+        assert!(runtime.resume().redraw);
+        assert_eq!(text_y(runtime.draw_plan()), -44);
     }
 
     #[test]

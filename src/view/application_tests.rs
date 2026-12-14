@@ -182,8 +182,13 @@ fn application_feedback_scroll_survives_rebuild_and_respects_controlled_reset() 
     assert_eq!(text_y(), -44);
     runtime.refresh();
     assert_eq!(text_y(), -44);
+    assert!(runtime.suspend());
+    assert!(runtime.draw_plan().commands.is_empty());
+    assert!(runtime.resume().redraw);
+    assert_eq!(text_y(), -44);
+    assert!(runtime.suspend());
     mode.store(1, Ordering::SeqCst);
-    runtime.refresh();
+    assert!(runtime.resume().redraw);
     assert_eq!(text_y(), 0);
     mode.store(0, Ordering::SeqCst);
     runtime.dispatch_event(&ViewEvent::ScrollBy {
@@ -192,8 +197,9 @@ fn application_feedback_scroll_survives_rebuild_and_respects_controlled_reset() 
     });
     runtime.refresh();
     assert_eq!(text_y(), -44);
+    assert!(runtime.suspend());
     mode.store(2, Ordering::SeqCst);
-    runtime.refresh();
+    assert!(runtime.resume().redraw);
     assert_eq!(text_y(), 0);
 }
 

@@ -42,9 +42,17 @@ pub(crate) fn install_linux_gtk_draw_plan(
     if let Some(updated) = runtime.set_typography_scale(linux_gtk_ui_font_scale()) {
         plan = updated;
     }
+    #[cfg(any(
+        feature = "widgets-base",
+        feature = "widgets-input",
+        feature = "widgets-list"
+    ))]
+    if runtime
+        .set_text_shaping_backend(linux_gtk_text_shaping_backend(drawing_area.pango_context()))
+    {
+        plan = runtime.current_composed_draw_plan().unwrap_or(plan);
+    }
     let plan = Rc::new(RefCell::new(plan));
-    #[cfg(feature = "text-input-core")]
-    runtime.set_text_shaping_backend(linux_gtk_text_shaping_backend(drawing_area.pango_context()));
     runtime.defer_app_command_execution();
     runtime.defer_ui_command_execution();
     let runtime = Rc::new(RefCell::new(runtime));
@@ -66,16 +74,15 @@ pub(crate) fn install_linux_gtk_draw_plan(
         let runtime_timer = Rc::clone(&runtime_timer);
         let ime = ime.clone();
         move |area, context, width, height| {
-            let invalidation = runtime.borrow_mut().refresh_invalidated_view();
-            if invalidation.handled || invalidation.redraw_plan.is_some() {
-                apply_linux_gtk_input_report_during_draw(
-                    invalidation,
-                    area,
-                    &plan,
-                    &runtime,
-                    &ime,
-                    application.as_ref(),
-                );
+            let frame = runtime.borrow_mut().refresh_invalidated_frame();
+            if let Some(invalidation) = frame {
+                // Do not dispatch effects or queue a second paint from draw.
+                if let Some(updated) = invalidation.redraw_plan {
+                    *plan.borrow_mut() = updated;
+                }
+                #[cfg(all(feature = "accessibility", feature = "text-input-core"))]
+                sync_linux_gtk_text_accessibility(area, &runtime);
+                sync_linux_gtk_ime(area, &runtime, &ime);
                 schedule_linux_gtk_runtime_tick(
                     area,
                     &plan,
@@ -244,13 +251,16 @@ pub(crate) fn install_linux_gtk_draw_plan(
         let ime = ime.clone();
         let runtime_timer = Rc::clone(&runtime_timer);
         move |motion, x, y| {
-            let report = runtime.borrow_mut().dispatch_pointer_move_with_modifiers(
+            let (report, request_frame) = runtime.borrow_mut().dispatch_frame_pointer_move(
                 crate::Point {
                     x: gtk_coordinate(x),
                     y: gtk_coordinate(y),
                 },
                 linux_gtk_pointer_modifiers(motion.current_event_state()),
             );
+            if request_frame {
+                area.queue_draw();
+            }
             #[cfg(feature = "resize")]
             area.set_cursor_from_name(Some(
                 match runtime.borrow().resize_cursor_at(crate::Point {
@@ -550,8 +560,7 @@ pub(crate) fn install_linux_gtk_draw_plan(
     });
     drawing_area.add_controller(focus);
     window.set_child(Some(&drawing_area));
-    // A hidden DrawingArea does not draw. Deliver invalidations through an
-    // owned native action so queued restore commands still reach the UI thread.
+    // Commands must reach hidden windows. Rebuilds stay pending until draw.
     let invalidation_action = gtk::gio::SimpleAction::new("zsui-invalidate", None);
     invalidation_action.connect_activate({
         let area = drawing_area.clone();
@@ -561,23 +570,28 @@ pub(crate) fn install_linux_gtk_draw_plan(
         let application = application.clone();
         let timer = runtime_timer.clone();
         move |_, _| {
-            let report = runtime.borrow_mut().refresh_invalidated_view();
-            apply_linux_gtk_input_report(
-                report,
-                &area,
-                &plan,
-                &runtime,
-                &ime,
-                application.as_ref(),
-            );
-            schedule_linux_gtk_runtime_tick(
-                &area,
-                &plan,
-                &runtime,
-                &ime,
-                application.clone(),
-                &timer,
-            );
+            let command = runtime.borrow_mut().dispatch_invalidation_command();
+            if let Some(report) = command {
+                apply_linux_gtk_input_report(
+                    report,
+                    &area,
+                    &plan,
+                    &runtime,
+                    &ime,
+                    application.as_ref(),
+                );
+                schedule_linux_gtk_runtime_tick(
+                    &area,
+                    &plan,
+                    &runtime,
+                    &ime,
+                    application.clone(),
+                    &timer,
+                );
+            }
+            if runtime.borrow().frame_rebuild_pending() {
+                area.queue_draw();
+            }
         }
     });
     let invalidation_binding = {
@@ -1094,51 +1108,12 @@ fn begin_linux_gtk_window_gesture(
 }
 
 fn apply_linux_gtk_input_report(
-    report: crate::native::NativeViewInputDispatchReport,
-    area: &gtk::DrawingArea,
-    plan: &Rc<RefCell<NativeDrawPlan>>,
-    runtime: &Rc<RefCell<crate::native::NativeViewInputRuntime>>,
-    ime: &gtk::IMMulticontext,
-    application: Option<&gtk::Application>,
-) -> crate::native::NativeViewInputDispatchReport {
-    apply_linux_gtk_input_report_with_redraw_request(
-        report,
-        area,
-        plan,
-        runtime,
-        ime,
-        application,
-        true,
-    )
-}
-
-fn apply_linux_gtk_input_report_during_draw(
-    report: crate::native::NativeViewInputDispatchReport,
-    area: &gtk::DrawingArea,
-    plan: &Rc<RefCell<NativeDrawPlan>>,
-    runtime: &Rc<RefCell<crate::native::NativeViewInputRuntime>>,
-    ime: &gtk::IMMulticontext,
-    application: Option<&gtk::Application>,
-) -> crate::native::NativeViewInputDispatchReport {
-    apply_linux_gtk_input_report_with_redraw_request(
-        report,
-        area,
-        plan,
-        runtime,
-        ime,
-        application,
-        false,
-    )
-}
-
-fn apply_linux_gtk_input_report_with_redraw_request(
     mut report: crate::native::NativeViewInputDispatchReport,
     area: &gtk::DrawingArea,
     plan: &Rc<RefCell<NativeDrawPlan>>,
     runtime: &Rc<RefCell<crate::native::NativeViewInputRuntime>>,
     ime: &gtk::IMMulticontext,
     application: Option<&gtk::Application>,
-    request_redraw: bool,
 ) -> crate::native::NativeViewInputDispatchReport {
     let dispatch_turn = runtime.borrow_mut().begin_deferred_dispatch();
     if dispatch_turn.is_some() {
@@ -1227,9 +1202,7 @@ fn apply_linux_gtk_input_report_with_redraw_request(
     }
     if let Some(updated) = report.redraw_plan.take() {
         *plan.borrow_mut() = updated;
-        if request_redraw {
-            area.queue_draw();
-        }
+        area.queue_draw();
     }
     if report.quit_requested {
         if let Some(application) = application {
@@ -1563,7 +1536,6 @@ impl TextLayout for LinuxGtkTextLayout {
     }
 }
 
-#[cfg(feature = "text-input-core")]
 fn linux_gtk_text_shaping_backend(
     context: gtk::pango::Context,
 ) -> crate::native_input_visuals::NativeTextShapingBackend {
@@ -1573,14 +1545,13 @@ fn linux_gtk_text_shaping_backend(
     })
 }
 
-#[cfg(feature = "text-input-core")]
 struct LinuxGtkPangoTextShaper {
     scale: std::sync::Mutex<f32>,
     context: gtk::pango::Context,
 }
 
-#[cfg(feature = "text-input-core")]
 impl crate::native_input_visuals::NativeTextShaper for LinuxGtkPangoTextShaper {
+    #[cfg(feature = "text-input-core")]
     fn shape_line_with_font(
         &self,
         text: &str,
@@ -1643,6 +1614,7 @@ impl crate::native_input_visuals::NativeTextShaper for LinuxGtkPangoTextShaper {
         Some(LinuxGtkTextLayout::new(self.context.clone()).measure(text, &style, max_width))
     }
 
+    #[cfg(feature = "text-input-core")]
     fn shape_line(&self, text: &str) -> Option<crate::native_input_visuals::NativeShapedTextLine> {
         shape_linux_gtk_text_line_at_scale(&self.context, text, self.typography_scale())
     }
@@ -1782,12 +1754,9 @@ impl<'a> LinuxGtkDrawSink<'a> {
         );
     }
 
-    fn add_round_rect(&self, rect: Rect, radius: i32) {
-        let x = f64::from(rect.x);
-        let y = f64::from(rect.y);
-        let width = f64::from(rect.width.max(0));
-        let height = f64::from(rect.height.max(0));
-        let radius = f64::from(radius.max(0)).min(width / 2.0).min(height / 2.0);
+    fn add_round_rect(&self, paint: &crate::render_protocol::RoundedRectPaint) {
+        let (x, y) = (paint.x, paint.y);
+        let (width, height, radius) = (paint.width, paint.height, paint.radius);
         if radius <= 0.0 {
             self.context.rectangle(x, y, width, height);
             return;
@@ -2105,59 +2074,22 @@ impl NativeDrawCommandSink for LinuxGtkDrawSink<'_> {
                 self.context.close_path();
                 let _ = self.context.fill();
             }
-            NativeDrawCommand::RoundRect {
-                rect,
-                fill,
-                stroke,
-                radius,
-            } => {
-                self.add_round_rect(*rect, *radius);
-                self.set_source(self.palette.resolve_source_fill(*fill));
-                if stroke.is_some() {
-                    let _ = self.context.fill_preserve();
-                } else {
-                    let _ = self.context.fill();
-                }
-                if let Some(stroke) = stroke {
-                    self.set_source(self.palette.resolve_source_fill(*stroke));
-                    self.context.set_line_width(1.0);
-                    let _ = self.context.stroke();
-                }
-            }
-            NativeDrawCommand::StyledRoundRect {
-                rect,
-                fill,
-                stroke,
-                radius,
-                width,
-            } => {
-                let inset = (*width).max(1) / 2;
-                let rect = &Rect {
-                    x: rect.x + inset,
-                    y: rect.y + inset,
-                    width: rect.width.saturating_sub(inset * 2),
-                    height: rect.height.saturating_sub(inset * 2),
+            NativeDrawCommand::RoundRect { .. }
+            | NativeDrawCommand::StyledRoundRect { .. }
+            | NativeDrawCommand::RoundFill { .. } => {
+                let Some(paint) = command.rounded_rect_paint() else {
+                    return;
                 };
-                let radius = &radius.saturating_sub(inset);
-                let stroke = &Some(*stroke);
-
-                self.add_round_rect(*rect, *radius);
-                self.set_source(self.palette.resolve_source_fill(*fill));
-                if stroke.is_some() {
+                self.add_round_rect(&paint);
+                self.set_source(self.palette.resolve_source_fill(paint.fill));
+                if let Some((stroke, width)) = paint.stroke {
                     let _ = self.context.fill_preserve();
+                    self.set_source(self.palette.resolve_source_fill(stroke));
+                    self.context.set_line_width(f64::from(width));
+                    let _ = self.context.stroke();
                 } else {
                     let _ = self.context.fill();
                 }
-                if let Some(stroke) = stroke {
-                    self.set_source(self.palette.resolve_source_fill(*stroke));
-                    self.context.set_line_width(f64::from((*width).max(1)));
-                    let _ = self.context.stroke();
-                }
-            }
-            NativeDrawCommand::RoundFill { rect, fill, radius } => {
-                self.add_round_rect(*rect, *radius);
-                self.set_source(self.palette.resolve_source_fill(*fill));
-                let _ = self.context.fill();
             }
             NativeDrawCommand::Text(command) => self.draw_text(command),
             #[cfg(feature = "password-box")]
@@ -2168,11 +2100,12 @@ impl NativeDrawCommandSink for LinuxGtkDrawSink<'_> {
                         .with_font_override(command.font.clone()),
                 );
             }
-            #[cfg(feature = "custom-icons")]
+            #[cfg(feature = "static-icons")]
             NativeDrawCommand::VectorIcon(command) => {
-                match command.image(
+                match command.image_at_scale(
                     self.palette.resolve(command.color),
                     self.palette.high_contrast,
+                    f64::from(self.area.scale_factor().max(1)),
                 ) {
                     Ok(image) => self.draw_image(&image),
                     Err(error) => {

@@ -146,6 +146,7 @@ impl ViewEditableTextDescriptor {
     }
 
     #[cfg(any(
+        test,
         feature = "number-box",
         feature = "auto-suggest",
         feature = "command-palette"

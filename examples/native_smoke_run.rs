@@ -103,12 +103,11 @@ use zsui::CommandId;
 ))]
 use zsui::NativeViewKey;
 #[cfg(any(
-    all(feature = "button", feature = "label"),
+    all(feature = "button", feature = "label", feature = "scroll"),
     all(feature = "toggle-button", feature = "label"),
     all(feature = "slider", feature = "label"),
     all(feature = "number-box", feature = "label"),
     all(feature = "password-box", feature = "label"),
-    all(feature = "tooltip", feature = "button", feature = "label"),
     all(feature = "radio", feature = "label"),
     all(feature = "auto-suggest", feature = "label"),
     all(feature = "color-picker", feature = "label"),
@@ -462,57 +461,6 @@ fn run_smoke(
                 NativeUiPlatform::Windows | NativeUiPlatform::Macos
             ));
     }
-    #[cfg(all(feature = "button", feature = "label"))]
-    if include_typed_view && !include_scroll_view {
-        smoke_options = smoke_options.native_view_key_down(NativeViewKey::Tab);
-        #[cfg(feature = "textbox")]
-        {
-            smoke_options = smoke_options
-                .native_view_click(Point { x: 260, y: 120 })
-                .native_view_drag(Point { x: 16, y: 120 }, Point { x: 32, y: 120 })
-                .native_view_text_input("ZSUI");
-        }
-        #[cfg(all(feature = "list", feature = "textbox", feature = "checkbox"))]
-        {
-            smoke_options = smoke_options
-                .native_view_click(Point { x: 260, y: 176 })
-                .native_view_key_down(NativeViewKey::Up);
-        }
-        #[cfg(all(feature = "list", feature = "textbox", not(feature = "checkbox")))]
-        {
-            smoke_options = smoke_options
-                .native_view_click(Point { x: 260, y: 220 })
-                .native_view_key_down(NativeViewKey::Up);
-        }
-        #[cfg(all(feature = "list", not(feature = "textbox"), feature = "checkbox"))]
-        {
-            smoke_options = smoke_options
-                .native_view_click(Point { x: 260, y: 140 })
-                .native_view_key_down(NativeViewKey::Up);
-        }
-        #[cfg(all(feature = "list", not(feature = "textbox"), not(feature = "checkbox")))]
-        {
-            smoke_options = smoke_options
-                .native_view_click(Point { x: 260, y: 180 })
-                .native_view_key_down(NativeViewKey::Up);
-        }
-        #[cfg(feature = "checkbox")]
-        {
-            smoke_options = smoke_options.native_view_click(Point { x: 260, y: 200 });
-        }
-        #[cfg(any(feature = "textbox", feature = "checkbox"))]
-        {
-            smoke_options = smoke_options
-                .native_view_click(Point { x: 260, y: 280 })
-                .native_view_key_down(NativeViewKey::Enter);
-        }
-        #[cfg(not(any(feature = "textbox", feature = "checkbox")))]
-        {
-            smoke_options = smoke_options
-                .native_view_click(Point { x: 260, y: 240 })
-                .native_view_key_down(NativeViewKey::Enter);
-        }
-    }
     #[cfg(all(feature = "button", feature = "label", feature = "scroll"))]
     if include_scroll_view {
         smoke_options = smoke_options
@@ -720,6 +668,7 @@ fn run_smoke(
         builder
     }
     .ui_command_executor(NativeWindowRuntimeDriver::new());
+    let mut typed_view_selected = false;
     let builder = if include_grid_view {
         attach_grid_view(builder)
     } else if include_toggle_button_view {
@@ -771,13 +720,19 @@ fn run_smoke(
     } else if include_scroll_view {
         attach_scroll_view(builder)
     } else if include_typed_view {
-        attach_typed_view(builder)
+        typed_view_selected = true;
+        let (typed, options) = attach_typed_view(builder, smoke_options)?;
+        smoke_options = options;
+        typed
     } else {
         builder
     };
     let run_report = builder
         .run_smoke(smoke_options)
         .map_err(|err| err.to_string())?;
+    if typed_view_selected {
+        verify_typed_view(&run_report)?;
+    }
     let interaction = NativeHostSmokeInteractionReport::from_native_window_smoke(
         platform.platform_name(),
         "real_native_host",
@@ -2257,24 +2212,34 @@ fn smoke_window_menu() -> MenuSpec {
 }
 
 #[cfg(all(feature = "button", feature = "label"))]
-fn attach_typed_view(builder: NativeWindowBuilder) -> NativeWindowBuilder {
+fn attach_typed_view(
+    builder: NativeWindowBuilder,
+    options: NativeWindowSmokeRunOptions,
+) -> Result<(NativeWindowBuilder, NativeWindowSmokeRunOptions), String> {
+    let mut options = options.native_view_key_down(NativeViewKey::Tab);
     let mut children = vec![text::<UiCommand>("ZSUI Native View Smoke")];
     #[cfg(feature = "textbox")]
     {
+        let editor = WidgetId::new(2);
+        options = options
+            .native_view_click_widget(editor)
+            .native_view_drag_widget(editor)
+            .native_view_text_input("ZSUI");
         children.push(
             textbox("A中文Z")
-                .id(WidgetId::new(2))
+                .id(editor)
                 .on_change(native_smoke_text_changed),
         );
     }
     #[cfg(feature = "list")]
     {
+        let pinned = WidgetId::new(5);
+        options = options
+            .native_view_click_widget(pinned)
+            .native_view_key_down(NativeViewKey::Up);
         children.push(
             list(
-                [
-                    (WidgetId::new(4), "Recent item"),
-                    (WidgetId::new(5), "Pinned item"),
-                ],
+                [(WidgetId::new(4), "Recent item"), (pinned, "Pinned item")],
                 |(id, label)| text(label).id(id),
             )
             .on_select(native_smoke_list_selected),
@@ -2282,18 +2247,59 @@ fn attach_typed_view(builder: NativeWindowBuilder) -> NativeWindowBuilder {
     }
     #[cfg(feature = "checkbox")]
     {
+        let dark = WidgetId::new(3);
+        options = options.native_view_click_widget(dark);
         children.push(
             checkbox("Dark mode", false)
-                .id(WidgetId::new(3))
+                .id(dark)
                 .on_toggle(native_smoke_toggle_changed),
         );
     }
+    let save = WidgetId::new(1);
+    options = options
+        .native_view_click_widget(save)
+        .native_view_key_down(NativeViewKey::Enter);
     children.push(
         button("Save")
-            .id(WidgetId::new(1))
+            .id(save)
             .on_click(UiCommand::app(CommandId("zsui.native_smoke.save"))),
     );
-    builder.ui_command_view(column(children))
+    Ok((builder.ui_command_view(column(children)), options))
+}
+
+fn verify_typed_view(report: &zsui::NativeWindowSmokeRunReport) -> Result<(), String> {
+    if report.native_view_unhandled_click_count > 0 || report.native_view_unhandled_key_count > 0 {
+        return Err(format!(
+            "typed view missed {} clicks and {} keys",
+            report.native_view_unhandled_click_count, report.native_view_unhandled_key_count
+        ));
+    }
+    let calls = |id: &str| {
+        report
+            .native_view_ui_command_ids
+            .iter()
+            .filter(|&&actual| actual == id)
+            .count()
+    };
+    if calls("zsui.native_smoke.save") != 2 || report.native_view_keyboard_activation_count != 1 {
+        return Err("expected one pointer and one keyboard Save activation".into());
+    }
+    #[cfg(feature = "textbox")]
+    if report.native_view_text_input_count == 0
+        || report.native_view_text_drag_count != 1
+        || calls("zsui.native_smoke.text_changed") == 0
+    {
+        return Err("the typed view did not deliver editor drag and text input".into());
+    }
+    #[cfg(feature = "list")]
+    if calls("zsui.native_smoke.list_selected") != 2 {
+        return Err("expected pointer and keyboard list selections".into());
+    }
+    #[cfg(feature = "checkbox")]
+    if calls("zsui.native_smoke.toggle_changed") != 1 {
+        return Err("expected one checkbox toggle".into());
+    }
+    Ok(())
 }
 
 #[cfg(all(feature = "button", feature = "label", feature = "textbox"))]
@@ -2348,8 +2354,11 @@ fn native_smoke_scrolled(_: zsui::Dp) -> UiCommand {
 }
 
 #[cfg(not(all(feature = "button", feature = "label")))]
-fn attach_typed_view(builder: NativeWindowBuilder) -> NativeWindowBuilder {
-    builder
+fn attach_typed_view(
+    _builder: NativeWindowBuilder,
+    _options: NativeWindowSmokeRunOptions,
+) -> Result<(NativeWindowBuilder, NativeWindowSmokeRunOptions), String> {
+    Err("--view requires the button and label features".into())
 }
 
 fn parse_platform(platform: &str) -> Result<NativeUiPlatform, String> {

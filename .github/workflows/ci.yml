@@ -48,6 +48,9 @@ jobs:
       - run: cargo test --locked --features full
       - run: cargo test --locked --examples --features full
       - run: cargo check --locked --no-default-features --features windows-win32
+      - run: cargo test --locked --no-default-features --features windows-host,windows-text-proof,window-chrome,button,label,textbox,native-smoke --lib directwrite_
+      - run: cargo test --locked --no-default-features --features windows-host,windows-rust-text,window-chrome,button,label,textbox,native-smoke --lib
+      - run: cargo test --locked --no-default-features --features static-icons --lib icon_asset::
       - run: cargo check --locked --example desktop_native_showcase --no-default-features --features desktop-native,window,button,label,textbox,toggle,list,scroll,style
       - shell: pwsh
         run: ./scripts/check-windows-text-accessibility.ps1 -Locked

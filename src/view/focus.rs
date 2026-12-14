@@ -149,6 +149,8 @@ trait LiveViewDriver: Send {
         offset: isize,
     ) -> Option<(WidgetId, ZsTabId)>;
     #[cfg(feature = "list")]
+    fn list_row_scroll_deltas(&self, widget: WidgetId) -> Vec<(WidgetId, Dp)>;
+    #[cfg(feature = "list")]
     fn widget_list_relative_widget(
         &self,
         widget: WidgetId,
@@ -495,6 +497,10 @@ impl SharedLiveViewRuntime {
     }
 
     #[cfg(feature = "list")]
+    pub(crate) fn list_row_scroll_deltas(&self, widget: WidgetId) -> Vec<(WidgetId, Dp)> {
+        self.lock().list_row_scroll_deltas(widget)
+    }
+    #[cfg(feature = "list")]
     pub fn widget_list_relative_widget(
         &self,
         widget: WidgetId,
@@ -538,6 +544,50 @@ impl PartialEq for SharedLiveViewRuntime {
     }
 }
 
+#[cfg(feature = "scroll")]
+type SuspendedScrolls<Msg> =
+    std::collections::BTreeMap<WidgetId, (std::mem::Discriminant<ViewNodeKind<Msg>>, Dp)>;
+
+#[cfg(feature = "scroll")]
+impl<Msg> ViewNode<Msg> {
+    fn save_scroll_positions(&self, positions: &mut SuspendedScrolls<Msg>) {
+        if let Some(id) = self.id.filter(|id| id.has_stable_identity()) {
+            let offset = match &self.kind {
+                ViewNodeKind::Scroll { offset_y, .. } if !self.scroll_offset_controlled => {
+                    *offset_y
+                }
+                _ if self.style.overflow_y == ViewOverflow::Auto => self.adaptive_scroll_offset_y,
+                _ => Dp::new(0.0),
+            };
+            if offset.0 > 0.0 {
+                positions.insert(id, (std::mem::discriminant(&self.kind), offset));
+            }
+        }
+        for child in &self.children {
+            child.save_scroll_positions(positions);
+        }
+    }
+
+    fn restore_scroll_positions(&mut self, positions: &SuspendedScrolls<Msg>) {
+        if let Some((kind, offset)) = self.id.and_then(|id| positions.get(&id)) {
+            if *kind == std::mem::discriminant(&self.kind) {
+                match &mut self.kind {
+                    ViewNodeKind::Scroll { offset_y, .. } if !self.scroll_offset_controlled => {
+                        *offset_y = *offset
+                    }
+                    _ if self.style.overflow_y == ViewOverflow::Auto => {
+                        self.adaptive_scroll_offset_y = *offset
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for child in &mut self.children {
+            child.restore_scroll_positions(positions);
+        }
+    }
+}
+
 struct TypedLiveViewDriver<State, Msg, ViewFn, UpdateFn>
 where
     Msg: Clone,
@@ -558,6 +608,8 @@ where
     revision: u64,
     animation_epoch: std::time::Instant,
     suspended: bool,
+    #[cfg(feature = "scroll")]
+    suspended_scrolls: SuspendedScrolls<Msg>,
     work: ViewWorkStats,
     invalidated_subtrees: BTreeSet<WidgetId>,
     #[cfg(feature = "toast")]
@@ -595,6 +647,8 @@ where
             revision: 0,
             animation_epoch: std::time::Instant::now(),
             suspended: false,
+            #[cfg(feature = "scroll")]
+            suspended_scrolls: Default::default(),
             work: ViewWorkStats::default(),
             invalidated_subtrees: BTreeSet::new(),
             #[cfg(feature = "toast")]
@@ -641,6 +695,11 @@ where
         next_view.restore_navigation_state(&self.view);
         #[cfg(feature = "scroll")]
         next_view.restore_adaptive_scroll_state(&self.view);
+        #[cfg(feature = "scroll")]
+        if !self.suspended_scrolls.is_empty() {
+            next_view.restore_scroll_positions(&self.suspended_scrolls);
+            self.suspended_scrolls.clear();
+        }
         self.view = next_view;
         self.layout_current_view();
     }
@@ -760,7 +819,10 @@ where
         if self.suspended {
             return false;
         }
+        #[cfg(feature = "scroll")]
+        self.view.save_scroll_positions(&mut self.suspended_scrolls);
         self.view = ViewNode::new(ViewNodeKind::Spacer);
+        self.text_measurements = Arc::new(ViewTextMeasurements::default());
         self.suspended = true;
         self.revision = self.revision.saturating_add(1);
         true
@@ -779,6 +841,7 @@ where
         self.revision = self.revision.saturating_add(1);
         LiveViewUpdate {
             redraw: true,
+            work: self.work,
             revision: self.revision,
             ..LiveViewUpdate::default()
         }
@@ -799,6 +862,7 @@ where
         self.revision = self.revision.saturating_add(1);
         LiveViewUpdate {
             redraw: true,
+            work: self.work,
             revision: self.revision,
             ..LiveViewUpdate::default()
         }
@@ -1126,6 +1190,10 @@ where
         self.view.widget_tab_cycle_target(focused, offset)
     }
 
+    #[cfg(feature = "list")]
+    fn list_row_scroll_deltas(&self, widget: WidgetId) -> Vec<(WidgetId, Dp)> {
+        self.view.list_row_scroll_deltas(widget)
+    }
     #[cfg(feature = "list")]
     fn widget_list_relative_widget(
         &self,

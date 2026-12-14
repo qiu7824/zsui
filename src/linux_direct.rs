@@ -102,8 +102,7 @@ pub(crate) struct LinuxDirectNativeWindowRunReport {
 
 pub(crate) fn run_linux_direct_native_window_event_loop(
     specs: &[WindowSpec],
-    draw_plans: &[Option<NativeDrawPlan>],
-    view_runtimes: &[crate::native::NativeViewInputRuntime],
+    views: crate::desktop_runtime::DesktopLaunchViews,
     auto_close_after_ms: Option<u64>,
     capture_path: Option<&Path>,
     proof_inputs: &[crate::NativeViewSmokeInput],
@@ -133,8 +132,7 @@ pub(crate) fn run_linux_direct_native_window_event_loop(
     let event_proxy = event_loop.create_proxy();
     let mut app = LinuxDirectApp::new(
         specs,
-        draw_plans,
-        view_runtimes,
+        views,
         auto_close_after_ms,
         capture_path,
         proof_inputs,
@@ -167,15 +165,14 @@ pub(crate) fn run_linux_direct_native_window_event_loop(
 
 #[derive(Debug, Clone, Copy)]
 enum LinuxDirectUserEvent {
-    InvalidateView,
+    InvalidateView(WinitWindowId),
     #[cfg(feature = "window-chrome")]
     CloseWindow(WinitWindowId),
 }
 
 struct LinuxDirectApp {
     specs: Vec<WindowSpec>,
-    initial_plans: Vec<Option<NativeDrawPlan>>,
-    initial_runtimes: Vec<crate::native::NativeViewInputRuntime>,
+    initial_views: crate::desktop_runtime::DesktopLaunchViews,
     windows: HashMap<WinitWindowId, LinuxDirectWindow>,
     context: Option<LinuxSoftBufferContext>,
     created_window_count: usize,
@@ -208,8 +205,7 @@ struct LinuxDirectApp {
 impl LinuxDirectApp {
     fn new(
         specs: &[WindowSpec],
-        draw_plans: &[Option<NativeDrawPlan>],
-        view_runtimes: &[crate::native::NativeViewInputRuntime],
+        views: crate::desktop_runtime::DesktopLaunchViews,
         auto_close_after_ms: Option<u64>,
         capture_path: Option<&Path>,
         proof_inputs: &[crate::NativeViewSmokeInput],
@@ -220,8 +216,7 @@ impl LinuxDirectApp {
         let close_after = auto_close_after_ms.map(|delay| Duration::from_millis(delay.max(1)));
         Self {
             specs: specs.to_vec(),
-            initial_plans: draw_plans.to_vec(),
-            initial_runtimes: view_runtimes.to_vec(),
+            initial_views: views,
             windows: HashMap::new(),
             context: None,
             created_window_count: 0,
@@ -265,9 +260,8 @@ impl LinuxDirectApp {
         self.context = Some(context);
 
         let specs = std::mem::take(&mut self.specs);
-        let mut initial_plans = std::mem::take(&mut self.initial_plans);
-        let mut initial_runtimes = std::mem::take(&mut self.initial_runtimes);
-        for (index, spec) in specs.into_iter().enumerate() {
+        let mut initial_views = std::mem::take(&mut self.initial_views);
+        for spec in specs {
             let mut attributes = WindowAttributes::default()
                 .with_title(spec.title.clone())
                 .with_inner_size(Size::Logical(LogicalSize::new(
@@ -305,14 +299,8 @@ impl LinuxDirectApp {
             let visible = spec.visible;
             let initial_width = spec.width;
             let initial_height = spec.height;
-            let mut runtime = initial_runtimes
-                .get_mut(index)
-                .map(|runtime| std::mem::take(runtime))
-                .unwrap_or_default();
-            let mut plan = initial_plans
-                .get_mut(index)
-                .and_then(Option::take)
-                .unwrap_or_default();
+            let (plan, mut runtime) = initial_views.take_next();
+            let mut plan = plan.unwrap_or_default();
             let text_context = linux_direct_text_context();
             #[cfg(feature = "linux-direct")]
             let system_scale = linux_direct_ui_font_scale();
@@ -321,11 +309,22 @@ impl LinuxDirectApp {
             if let Some(updated) = runtime.set_typography_scale(system_scale) {
                 plan = updated;
             }
-            #[cfg(all(feature = "text-input-core", feature = "linux-direct"))]
+            #[cfg(all(
+                any(
+                    feature = "widgets-base",
+                    feature = "widgets-input",
+                    feature = "widgets-list"
+                ),
+                feature = "linux-direct"
+            ))]
             runtime
                 .set_text_shaping_backend(linux_direct_text_shaping_backend(text_context.clone()));
             #[cfg(all(
-                feature = "text-input-core",
+                any(
+                    feature = "widgets-base",
+                    feature = "widgets-input",
+                    feature = "widgets-list"
+                ),
                 feature = "linux-direct-lite",
                 not(feature = "linux-direct")
             ))]
@@ -565,10 +564,14 @@ impl ApplicationHandler<LinuxDirectUserEvent> for LinuxDirectApp {
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: LinuxDirectUserEvent) {
         match event {
-            LinuxDirectUserEvent::InvalidateView => {
-                for window in self.windows.values_mut() {
-                    let report = window.runtime.refresh_invalidated_view();
-                    window.apply_report(report, event_loop);
+            LinuxDirectUserEvent::InvalidateView(id) => {
+                if let Some(window) = self.windows.get_mut(&id) {
+                    if let Some(report) = window.runtime.dispatch_invalidation_command() {
+                        window.apply_report(report, event_loop);
+                    }
+                    if window.runtime.frame_rebuild_pending() {
+                        window.window.request_redraw();
+                    }
                 }
             }
             #[cfg(feature = "window-chrome")]
@@ -666,10 +669,13 @@ impl ApplicationHandler<LinuxDirectUserEvent> for LinuxDirectApp {
                     window.sync_accessibility();
                 }
                 if !menu_captures {
-                    let report = window.runtime.dispatch_pointer_move_with_modifiers(
+                    let (report, request_frame) = window.runtime.dispatch_frame_pointer_move(
                         window.content_point(point),
                         linux_pointer_modifiers(window.modifiers),
                     );
+                    if request_frame {
+                        window.window.request_redraw();
+                    }
                     window.apply_report(report, event_loop);
                     window.window.set_cursor(
                         window
@@ -1056,8 +1062,9 @@ impl LinuxDirectWindow {
 
     fn bind_invalidation_target(&mut self, proxy: EventLoopProxy<LinuxDirectUserEvent>) {
         self.event_proxy = Some(proxy.clone());
+        let id = self.window.id();
         self._invalidation_binding = self.runtime.bind_invalidation_target(move || {
-            let _ = proxy.send_event(LinuxDirectUserEvent::InvalidateView);
+            let _ = proxy.send_event(LinuxDirectUserEvent::InvalidateView(id));
         });
     }
 
@@ -1612,6 +1619,15 @@ impl LinuxDirectWindow {
     }
 
     fn redraw(&mut self) -> Result<(), String> {
+        if let Some(report) = self.runtime.refresh_invalidated_frame() {
+            if let Some(plan) = report.redraw_plan {
+                self.plan = plan;
+            }
+            self.sync_text_input();
+            #[cfg(feature = "linux-direct-accessibility")]
+            self.sync_accessibility();
+            self.schedule_tick();
+        }
         let width = NonZeroU32::new(self.physical_size.width.max(1))
             .ok_or_else(|| "Linux direct surface width is zero".to_string())?;
         let height = NonZeroU32::new(self.physical_size.height.max(1))
@@ -2056,12 +2072,9 @@ impl<'a> LinuxDirectDrawSink<'a> {
         );
     }
 
-    fn add_round_rect(&self, rect: Rect, radius: i32) {
-        let x = f64::from(rect.x);
-        let y = f64::from(rect.y);
-        let width = f64::from(rect.width.max(0));
-        let height = f64::from(rect.height.max(0));
-        let radius = f64::from(radius.max(0)).min(width / 2.0).min(height / 2.0);
+    fn add_round_rect(&self, paint: &crate::render_protocol::RoundedRectPaint) {
+        let (x, y) = (paint.x, paint.y);
+        let (width, height, radius) = (paint.width, paint.height, paint.radius);
         if radius <= 0.0 {
             self.context.rectangle(x, y, width, height);
             return;
@@ -2359,59 +2372,22 @@ impl NativeDrawCommandSink for LinuxDirectDrawSink<'_> {
                 self.context.close_path();
                 let _ = self.context.fill();
             }
-            NativeDrawCommand::RoundRect {
-                rect,
-                fill,
-                stroke,
-                radius,
-            } => {
-                self.add_round_rect(*rect, *radius);
-                self.set_source(self.palette.resolve_source_fill(*fill));
-                if stroke.is_some() {
-                    let _ = self.context.fill_preserve();
-                } else {
-                    let _ = self.context.fill();
-                }
-                if let Some(stroke) = stroke {
-                    self.set_source(self.palette.resolve_source_fill(*stroke));
-                    self.context.set_line_width(1.0);
-                    let _ = self.context.stroke();
-                }
-            }
-            NativeDrawCommand::StyledRoundRect {
-                rect,
-                fill,
-                stroke,
-                radius,
-                width,
-            } => {
-                let inset = (*width).max(1) / 2;
-                let rect = &Rect {
-                    x: rect.x + inset,
-                    y: rect.y + inset,
-                    width: rect.width.saturating_sub(inset * 2),
-                    height: rect.height.saturating_sub(inset * 2),
+            NativeDrawCommand::RoundRect { .. }
+            | NativeDrawCommand::StyledRoundRect { .. }
+            | NativeDrawCommand::RoundFill { .. } => {
+                let Some(paint) = command.rounded_rect_paint() else {
+                    return;
                 };
-                let radius = &radius.saturating_sub(inset);
-                let stroke = &Some(*stroke);
-
-                self.add_round_rect(*rect, *radius);
-                self.set_source(self.palette.resolve_source_fill(*fill));
-                if stroke.is_some() {
+                self.add_round_rect(&paint);
+                self.set_source(self.palette.resolve_source_fill(paint.fill));
+                if let Some((stroke, width)) = paint.stroke {
                     let _ = self.context.fill_preserve();
+                    self.set_source(self.palette.resolve_source_fill(stroke));
+                    self.context.set_line_width(f64::from(width));
+                    let _ = self.context.stroke();
                 } else {
                     let _ = self.context.fill();
                 }
-                if let Some(stroke) = stroke {
-                    self.set_source(self.palette.resolve_source_fill(*stroke));
-                    self.context.set_line_width(f64::from((*width).max(1)));
-                    let _ = self.context.stroke();
-                }
-            }
-            NativeDrawCommand::RoundFill { rect, fill, radius } => {
-                self.add_round_rect(*rect, *radius);
-                self.set_source(self.palette.resolve_source_fill(*fill));
-                let _ = self.context.fill();
             }
             NativeDrawCommand::Text(command) => self.draw_text(command),
             #[cfg(feature = "password-box")]
@@ -2422,11 +2398,12 @@ impl NativeDrawCommandSink for LinuxDirectDrawSink<'_> {
                         .with_font_override(command.font.clone()),
                 );
             }
-            #[cfg(feature = "custom-icons")]
+            #[cfg(feature = "static-icons")]
             NativeDrawCommand::VectorIcon(command) => {
-                match command.image(
+                match command.image_at_scale(
                     self.palette.resolve(command.color),
                     self.palette.high_contrast,
+                    self.scale_factor,
                 ) {
                     Ok(image) => self.draw_image(&image),
                     Err(error) => {
@@ -2602,7 +2579,7 @@ fn linux_direct_text_context() -> LinuxDirectTextContext {
     pangocairo::FontMap::default().create_context()
 }
 
-#[cfg(all(feature = "text-input-core", feature = "linux-direct"))]
+#[cfg(feature = "linux-direct")]
 fn linux_direct_text_shaping_backend(
     context: pango::Context,
 ) -> crate::native_input_visuals::NativeTextShapingBackend {
@@ -2612,14 +2589,15 @@ fn linux_direct_text_shaping_backend(
     })
 }
 
-#[cfg(all(feature = "text-input-core", feature = "linux-direct"))]
+#[cfg(feature = "linux-direct")]
 struct LinuxDirectPangoTextShaper {
     scale: std::sync::Mutex<f32>,
     context: pango::Context,
 }
 
-#[cfg(all(feature = "text-input-core", feature = "linux-direct"))]
+#[cfg(feature = "linux-direct")]
 impl crate::native_input_visuals::NativeTextShaper for LinuxDirectPangoTextShaper {
+    #[cfg(feature = "text-input-core")]
     fn shape_line_with_font(
         &self,
         text: &str,
@@ -2682,6 +2660,7 @@ impl crate::native_input_visuals::NativeTextShaper for LinuxDirectPangoTextShape
         Some(LinuxDirectTextLayout::new(self.context.clone()).measure(text, &style, max_width))
     }
 
+    #[cfg(feature = "text-input-core")]
     fn shape_line(&self, text: &str) -> Option<crate::native_input_visuals::NativeShapedTextLine> {
         shape_linux_direct_text_line_at_scale(&self.context, text, self.typography_scale())
     }
@@ -2692,11 +2671,7 @@ fn linux_direct_text_context() -> LinuxDirectTextContext {
     crate::linux_direct_lite::LinuxLiteTextSystem::new(linux_direct_configured_font_name())
 }
 
-#[cfg(all(
-    feature = "text-input-core",
-    feature = "linux-direct-lite",
-    not(feature = "linux-direct")
-))]
+#[cfg(all(feature = "linux-direct-lite", not(feature = "linux-direct")))]
 fn linux_direct_lite_text_shaping_backend(
     system: crate::linux_direct_lite::LinuxLiteTextSystem,
 ) -> crate::native_input_visuals::NativeTextShapingBackend {
@@ -2706,22 +2681,15 @@ fn linux_direct_lite_text_shaping_backend(
     })
 }
 
-#[cfg(all(
-    feature = "text-input-core",
-    feature = "linux-direct-lite",
-    not(feature = "linux-direct")
-))]
+#[cfg(all(feature = "linux-direct-lite", not(feature = "linux-direct")))]
 struct LinuxDirectLiteTextShaper {
     scale: std::sync::Mutex<f32>,
     system: crate::linux_direct_lite::LinuxLiteTextSystem,
 }
 
-#[cfg(all(
-    feature = "text-input-core",
-    feature = "linux-direct-lite",
-    not(feature = "linux-direct")
-))]
+#[cfg(all(feature = "linux-direct-lite", not(feature = "linux-direct")))]
 impl crate::native_input_visuals::NativeTextShaper for LinuxDirectLiteTextShaper {
+    #[cfg(feature = "text-input-core")]
     fn shape_line_with_font(
         &self,
         text: &str,
@@ -2795,6 +2763,7 @@ impl crate::native_input_visuals::NativeTextShaper for LinuxDirectLiteTextShaper
         )
     }
 
+    #[cfg(feature = "text-input-core")]
     fn shape_line(&self, text: &str) -> Option<crate::native_input_visuals::NativeShapedTextLine> {
         crate::linux_direct_lite::shape_linux_lite_text_line_at_scale(
             &self.system,

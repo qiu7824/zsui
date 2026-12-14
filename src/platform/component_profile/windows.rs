@@ -59,7 +59,16 @@ pub(super) const fn profile() -> PlatformComponentProfile {
                 display_font_family: "Segoe UI Variable Display",
                 monospace_font_family: "Consolas",
                 icon_font_family: "Segoe Fluent Icons",
-                rasterization: "zsui_rust_text_swash_win32_dib",
+                rasterization: if cfg!(feature = "windows-rust-text") {
+                    "zsui_rust_text_swash_win32_dib"
+                } else if cfg!(all(
+                    feature = "windows-host",
+                    not(feature = "windows-directwrite")
+                )) {
+                    "gdi_cleartype"
+                } else {
+                    "directwrite_win32_dib"
+                },
             },
         },
         focus_visuals: PlatformFocusVisualProfile {

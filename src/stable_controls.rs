@@ -321,7 +321,7 @@ impl Icon {
     }
 }
 
-#[cfg(feature = "custom-icons")]
+#[cfg(feature = "static-icons")]
 impl From<Icon> for crate::IconSource {
     fn from(icon: Icon) -> Self {
         Self::Semantic(icon.into_raw())

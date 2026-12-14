@@ -235,33 +235,28 @@ impl Direct2dPainter {
             for command in &plan.commands {
                 unsafe {
                     match command {
-                        NativeDrawCommand::StyledRoundRect {
-                            rect: bounds,
-                            fill: ink,
-                            stroke,
-                            width,
-                            radius,
-                        } => {
-                            let inset = (*width).max(1) as f32 / 2.0;
-                            let mut bounds = rect(*bounds);
-                            bounds.left += inset;
-                            bounds.top += inset;
-                            bounds.right -= inset;
-                            bounds.bottom -= inset;
-                            let shape = D2D1_ROUNDED_RECT {
-                                rect: bounds,
-                                radiusX: (*radius as f32 - inset).max(0.0),
-                                radiusY: (*radius as f32 - inset).max(0.0),
+                        NativeDrawCommand::RoundRect { .. }
+                        | NativeDrawCommand::RoundFill { .. }
+                        | NativeDrawCommand::StyledRoundRect { .. } => {
+                            let Some(paint) = command.rounded_rect_paint() else {
+                                continue;
                             };
-                            brush.SetColor(&fill(palette, *ink, high_contrast));
+                            let shape = D2D1_ROUNDED_RECT {
+                                rect: D2D_RECT_F {
+                                    left: paint.x as f32,
+                                    top: paint.y as f32,
+                                    right: (paint.x + paint.width) as f32,
+                                    bottom: (paint.y + paint.height) as f32,
+                                },
+                                radiusX: paint.radius as f32,
+                                radiusY: paint.radius as f32,
+                            };
+                            brush.SetColor(&fill(palette, paint.fill, high_contrast));
                             target.FillRoundedRectangle(&shape, &brush);
-                            brush.SetColor(&fill(palette, *stroke, high_contrast));
-                            target.DrawRoundedRectangle(
-                                &shape,
-                                &brush,
-                                (*width).max(1) as f32,
-                                None,
-                            );
+                            if let Some((stroke, width)) = paint.stroke {
+                                brush.SetColor(&fill(palette, stroke, high_contrast));
+                                target.DrawRoundedRectangle(&shape, &brush, width as f32, None);
+                            }
                         }
                         NativeDrawCommand::FillRect {
                             rect: bounds,
@@ -282,39 +277,6 @@ impl Direct2dPainter {
                                 (*width).max(1) as f32,
                                 None,
                             );
-                        }
-                        NativeDrawCommand::RoundFill {
-                            rect: bounds,
-                            fill: ink,
-                            radius,
-                        } => {
-                            brush.SetColor(&fill(palette, *ink, high_contrast));
-                            target.FillRoundedRectangle(
-                                &D2D1_ROUNDED_RECT {
-                                    rect: rect(*bounds),
-                                    radiusX: (*radius).max(0) as f32,
-                                    radiusY: (*radius).max(0) as f32,
-                                },
-                                &brush,
-                            );
-                        }
-                        NativeDrawCommand::RoundRect {
-                            rect: bounds,
-                            fill: ink,
-                            stroke,
-                            radius,
-                        } => {
-                            let shape = D2D1_ROUNDED_RECT {
-                                rect: rect(*bounds),
-                                radiusX: (*radius).max(0) as f32,
-                                radiusY: (*radius).max(0) as f32,
-                            };
-                            brush.SetColor(&fill(palette, *ink, high_contrast));
-                            target.FillRoundedRectangle(&shape, &brush);
-                            if let Some(stroke) = stroke {
-                                brush.SetColor(&fill(palette, *stroke, high_contrast));
-                                target.DrawRoundedRectangle(&shape, &brush, 1.0, None);
-                            }
                         }
                         NativeDrawCommand::FillTriangle { points, fill: ink } => {
                             let path = self.factory.CreatePathGeometry().map_err(failure)?;
@@ -593,6 +555,51 @@ unsafe fn text_or_icon_pixels(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(feature = "native-smoke")]
+    fn rounded_editor_borders_stay_inside_the_transparent_surface() {
+        let mut painter = Direct2dPainter::new(48, 32, false).unwrap();
+        let rect = crate::Rect {
+            x: 5,
+            y: 4,
+            width: 36,
+            height: 22,
+        };
+        let plan = NativeDrawPlan::new([NativeDrawCommand::RoundRect {
+            rect,
+            fill: crate::NativeDrawFill::Color(Color::rgb(255, 255, 255)),
+            stroke: Some(crate::NativeDrawFill::Color(Color::rgb(28, 62, 102))),
+            radius: 6,
+        }]);
+        painter
+            .render(
+                48,
+                32,
+                Some(&plan),
+                WindowsGdiPalette::default(),
+                false,
+                crate::Dpi::standard(),
+                WindowsGdiResourceCache::default(),
+                true,
+            )
+            .unwrap();
+        for (x, y) in [(4, 15), (41, 15), (23, 3), (23, 26)] {
+            assert_eq!(
+                painter.proof_pixel(x, y).unwrap()[3],
+                0,
+                "outside at {x},{y}"
+            );
+        }
+        for (x, y) in [(5, 15), (40, 15), (23, 4), (23, 25)] {
+            assert_eq!(
+                painter.proof_pixel(x, y).unwrap(),
+                [102, 62, 28, 255],
+                "inside at {x},{y}"
+            );
+        }
+    }
+
     #[test]
     fn software_surface_preserves_premultiplied_alpha_and_clips() {
         let mut painter = Direct2dPainter::new(24, 24, false).unwrap();

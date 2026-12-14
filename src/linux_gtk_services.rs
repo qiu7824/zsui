@@ -41,8 +41,7 @@ pub(crate) struct LinuxGtkNativeWindowRunReport {
 
 pub(crate) fn run_linux_gtk_native_window_event_loop(
     specs: &[WindowSpec],
-    draw_plans: &[Option<crate::NativeDrawPlan>],
-    view_runtimes: &[crate::native::NativeViewInputRuntime],
+    views: crate::desktop_runtime::DesktopLaunchViews,
     auto_close_after_ms: Option<u64>,
     capture_path: Option<&std::path::Path>,
     proof_inputs: &[crate::NativeViewSmokeInput],
@@ -65,8 +64,6 @@ pub(crate) fn run_linux_gtk_native_window_event_loop(
         .flags(gio::ApplicationFlags::NON_UNIQUE)
         .build();
     let specs = Rc::new(specs.to_vec());
-    let draw_plans = Rc::new(draw_plans.to_vec());
-    let view_runtimes = Rc::new(view_runtimes.to_vec());
     let state = Rc::new(RefCell::new(None::<LinuxGtkRuntimeState>));
     let startup_error = Rc::new(RefCell::new(None::<String>));
     let created_count = Rc::new(RefCell::new(0_usize));
@@ -81,8 +78,7 @@ pub(crate) fn run_linux_gtk_native_window_event_loop(
 
     application.connect_activate({
         let specs = Rc::clone(&specs);
-        let draw_plans = Rc::clone(&draw_plans);
-        let view_runtimes = Rc::clone(&view_runtimes);
+        let launch = RefCell::new(Some(views));
         let state = Rc::clone(&state);
         let startup_error = Rc::clone(&startup_error);
         let created_count = Rc::clone(&created_count);
@@ -95,20 +91,19 @@ pub(crate) fn run_linux_gtk_native_window_event_loop(
         let accessibility_node_count = Rc::clone(&accessibility_node_count);
         let resize_evidence = Rc::clone(&resize_evidence);
         move |application| {
-            if state.borrow().is_some() {
+            // GTK may activate again. The first activation transfers the
+            // scene to the windows and leaves no copy on the signal handler.
+            let Some(mut views) = launch.take() else {
                 return;
-            }
+            };
             let mut windows = LinuxGtkWindowService::from_application(application.clone());
             let mut ids = Vec::with_capacity(specs.len());
             for (index, spec) in specs.iter().enumerate() {
                 match windows.create_window(&spec.clone().visible(false)) {
                     Ok(id) => {
-                        if let Some(plan) = draw_plans.get(index).and_then(Clone::clone) {
-                            if let Err(error) = windows.set_window_view_content(
-                                id,
-                                plan,
-                                view_runtimes.get(index).cloned().unwrap_or_default(),
-                            ) {
+                        let (plan, runtime) = views.take_next();
+                        if let Some(plan) = plan {
+                            if let Err(error) = windows.set_window_view_content(id, plan, runtime) {
                                 *startup_error.borrow_mut() = Some(error.to_string());
                                 application.quit();
                                 return;
@@ -486,13 +481,32 @@ fn gtk_dimension(value: u32) -> i32 {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct LinuxGtkClipboardService;
 
-impl ClipboardService for LinuxGtkClipboardService {
+pub(crate) struct GtkEditorClipboard;
+
+impl ClipboardService for GtkEditorClipboard {
     fn read_clipboard(&mut self) -> ZsuiResult<Option<ClipboardData>> {
         let clipboard = gtk_system_clipboard("gtk_read_clipboard")?;
-        let text = MainContext::default()
+        let formats = clipboard.formats();
+        if !formats.contains_type(String::static_type())
+            && !formats.contain_mime_type("text/plain;charset=utf-8")
+            && !formats.contain_mime_type("text/plain")
+        {
+            return Ok(None);
+        }
+        MainContext::default()
             .block_on(clipboard.read_text_future())
             .map(|text| text.map(|text| ClipboardData::Text(text.to_string())))
-            .map_err(|error| ZsuiError::host("gtk_read_clipboard", error.to_string()))?;
+            .map_err(|error| ZsuiError::host("gtk_read_clipboard", error.to_string()))
+    }
+
+    fn write_clipboard(&mut self, data: &ClipboardData) -> ZsuiResult<()> {
+        LinuxGtkClipboardService.write_clipboard(data)
+    }
+}
+
+impl ClipboardService for LinuxGtkClipboardService {
+    fn read_clipboard(&mut self) -> ZsuiResult<Option<ClipboardData>> {
+        let text = GtkEditorClipboard.read_clipboard()?;
         if text.is_some() {
             Ok(text)
         } else {

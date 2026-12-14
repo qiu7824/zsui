@@ -17,21 +17,33 @@ use std::{
 };
 
 const NATIVE_TEXT_SHAPING_CACHE_CAPACITY: usize = 256;
+const NATIVE_TEXT_SHAPING_CACHE_BYTES: usize = 1024 * 1024;
+
+#[derive(Default)]
+struct ShapedLineStore {
+    rows: VecDeque<(String, NativeShapedTextLine)>,
+    bytes: usize,
+}
+
+fn retained_line_bytes(text: &str, line: &NativeShapedTextLine) -> usize {
+    text.len()
+        .saturating_add(std::mem::size_of_val(line.clusters.as_slice()))
+        .saturating_add(std::mem::size_of_val(line.carets.as_slice()))
+}
 
 #[allow(dead_code)]
 #[derive(Clone, Default)]
 pub(crate) struct NativeTextShapingCache {
     text_bounds: Arc<Mutex<Option<(Rect, bool)>>>,
     font: Arc<Mutex<Option<Arc<crate::FontSpec>>>>,
-    entries: Arc<Mutex<VecDeque<(String, NativeShapedTextLine)>>>,
+    entries: Arc<Mutex<ShapedLineStore>>,
 }
 
 #[allow(dead_code)]
 impl NativeTextShapingCache {
     fn release_idle_memory(&self) {
         if let Ok(mut entries) = self.entries.lock() {
-            entries.clear();
-            entries.shrink_to_fit();
+            *entries = ShapedLineStore::default();
         }
     }
 
@@ -41,19 +53,29 @@ impl NativeTextShapingCache {
         shape: impl FnOnce() -> Option<NativeShapedTextLine>,
     ) -> Option<NativeShapedTextLine> {
         if let Ok(mut entries) = self.entries.lock() {
-            if let Some(position) = entries.iter().position(|(cached, _)| cached == text) {
-                let entry = entries.remove(position)?;
+            if let Some(position) = entries.rows.iter().position(|(cached, _)| cached == text) {
+                let entry = entries.rows.remove(position)?;
                 let shaped = entry.1.clone();
-                entries.push_back(entry);
+                entries.rows.push_back(entry);
                 return Some(shaped);
             }
         }
         let shaped = shape()?;
+        let bytes = retained_line_bytes(text, &shaped);
+        if bytes > NATIVE_TEXT_SHAPING_CACHE_BYTES {
+            return Some(shaped);
+        }
         if let Ok(mut entries) = self.entries.lock() {
-            if entries.len() == NATIVE_TEXT_SHAPING_CACHE_CAPACITY {
-                entries.pop_front();
+            while entries.rows.len() >= NATIVE_TEXT_SHAPING_CACHE_CAPACITY
+                || entries.bytes > NATIVE_TEXT_SHAPING_CACHE_BYTES - bytes
+            {
+                let Some((old_text, old_line)) = entries.rows.pop_front() else {
+                    break;
+                };
+                entries.bytes -= retained_line_bytes(&old_text, &old_line);
             }
-            entries.push_back((text.to_string(), shaped.clone()));
+            entries.rows.push_back((text.to_string(), shaped.clone()));
+            entries.bytes += bytes;
         }
         Some(shaped)
     }
@@ -77,7 +99,11 @@ pub(crate) trait NativeTextShaper {
         None
     }
 
-    fn shape_line(&self, text: &str) -> Option<NativeShapedTextLine>;
+    // Measurement is also used by display-only builds. Editor-enabled
+    // backends additionally provide caret and cluster geometry.
+    fn shape_line(&self, _text: &str) -> Option<NativeShapedTextLine> {
+        None
+    }
     fn shape_line_with_font(
         &self,
         text: &str,
@@ -541,6 +567,23 @@ pub(crate) fn native_text_visual_geometry_in_viewport_with_backend(
     let multiline = target.kind == ViewHitTargetKind::TextEditor;
     let metrics = native_text_visual_metrics_with_backend(target, dpi, backend);
     let text_bounds = metrics.text_bounds;
+    if text_bounds.width <= 0 || text_bounds.height <= 0 {
+        // A width cap or padding can leave an otherwise focusable field
+        // with no ink area. Retain the selection but paint no caret.
+        return NativeTextVisualGeometry {
+            caret: Rect {
+                x: text_bounds
+                    .x
+                    .min(target.bounds.x.saturating_add(target.bounds.width)),
+                y: text_bounds
+                    .y
+                    .min(target.bounds.y.saturating_add(target.bounds.height)),
+                width: 0,
+                height: 0,
+            },
+            selections: Vec::new(),
+        };
+    }
     let line_height = metrics.line_height;
     let lines = text_lines_with_backend(
         value,
@@ -562,18 +605,18 @@ pub(crate) fn native_text_visual_geometry_in_viewport_with_backend(
         .x
         .saturating_add(caret_line_x)
         .saturating_sub(horizontal_scroll_px);
+    let caret_width = metrics.caret_width(dpi);
     let caret_x = caret_x.clamp(
         text_bounds.x,
         text_bounds
             .x
-            .saturating_add(text_bounds.width)
-            .saturating_sub(1),
+            .saturating_add(text_bounds.width - caret_width),
     );
     let caret_y = visual_row_y(text_bounds.y, caret_row, first_visible_row, line_height);
     let caret = Rect {
         x: caret_x,
         y: caret_y,
-        width: Dp::new(1.0).to_px(dpi).round_i32().max(1),
+        width: caret_width,
         height: line_height
             .min(
                 text_bounds
@@ -1137,23 +1180,26 @@ pub(crate) fn native_text_horizontal_scroll_for_caret_with_backend(
         backend,
     );
     let (_, caret_x) = text_position_x(value, snap_grapheme_index(value, caret), &lines);
+    let visible_advance = metrics
+        .text_bounds
+        .width
+        .saturating_sub(metrics.caret_width(dpi))
+        .max(0);
     let maximum_scroll = lines
         .iter()
         .map(|line| line.width)
         .max()
         .unwrap_or(0)
-        .saturating_add(1)
-        .saturating_sub(metrics.text_bounds.width)
+        .saturating_sub(visible_advance)
         .max(0);
     let mut scroll = i32::try_from(horizontal_scroll_px)
         .unwrap_or(i32::MAX)
         .min(maximum_scroll);
     if caret_x < scroll {
         scroll = caret_x.max(0);
-    } else if caret_x >= scroll.saturating_add(metrics.text_bounds.width) {
+    } else if caret_x > scroll.saturating_add(visible_advance) {
         scroll = caret_x
-            .saturating_add(1)
-            .saturating_sub(metrics.text_bounds.width)
+            .saturating_sub(visible_advance)
             .min(maximum_scroll)
             .max(0);
     }
@@ -1407,6 +1453,9 @@ pub(crate) fn decorate_native_text_edit_visuals_in_viewport_with_backend(
         dpi,
         backend,
     );
+    if geometry.caret.width == 0 || geometry.caret.height == 0 {
+        return geometry;
+    }
     if target.kind == ViewHitTargetKind::TextEditor {
         decorate_native_text_editor_viewport_with_backend(
             plan,
@@ -2206,6 +2255,16 @@ struct NativeTextVisualMetrics {
     line_height: i32,
 }
 
+impl NativeTextVisualMetrics {
+    fn caret_width(&self, dpi: Dpi) -> i32 {
+        Dp::new(1.0)
+            .to_px(dpi)
+            .round_i32()
+            .max(1)
+            .min(self.text_bounds.width.max(0))
+    }
+}
+
 #[cfg(test)]
 fn native_text_visual_metrics(target: ViewHitTarget, dpi: Dpi) -> NativeTextVisualMetrics {
     native_text_visual_metrics_with_scale(target, dpi, 1.0)
@@ -2233,7 +2292,7 @@ fn native_text_visual_metrics_with_backend(
     if let Some((mut bounds, multiline)) = backend.text_bounds() {
         if !multiline {
             bounds.y += ((bounds.height - metrics.line_height) / 2).max(0);
-            bounds.height = bounds.height.min(metrics.line_height).max(1);
+            bounds.height = bounds.height.min(metrics.line_height).max(0);
         }
         metrics.text_bounds = bounds;
     }
@@ -3689,6 +3748,38 @@ mod tests {
             ),
             1
         );
+    }
+
+    #[test]
+    fn editor_line_cache_bounds_geometry_bytes_and_skips_oversized_rows() {
+        let cache = NativeTextShapingCache::default();
+        for i in 0..12 {
+            let line = format!("{i} {}", "字".repeat(3000));
+            cache
+                .shape(&line, || {
+                    Some(NativeShapedTextLine::logical_cells(&line, 8))
+                })
+                .unwrap();
+        }
+        {
+            let entries = cache.entries.lock().unwrap();
+            assert!(entries.bytes <= NATIVE_TEXT_SHAPING_CACHE_BYTES);
+            assert!(entries.rows.len() < 12 && !entries.rows.is_empty());
+        }
+        let big = "W".repeat(32_768);
+        let line = cache
+            .shape(&big, || Some(NativeShapedTextLine::logical_cells(&big, 8)))
+            .unwrap();
+        assert_eq!(line.clusters.len(), big.len());
+        assert!(cache
+            .entries
+            .lock()
+            .unwrap()
+            .rows
+            .iter()
+            .all(|(key, _)| key != &big));
+        cache.release_idle_memory();
+        assert_eq!(cache.entries.lock().unwrap().bytes, 0);
     }
 
     #[test]

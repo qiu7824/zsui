@@ -1,20 +1,25 @@
+#[derive(Debug, Clone, Default)]
+struct WindowsDragState {
+    text_moved: bool,
+    #[cfg(feature = "canvas")]
+    canvas_pointer: bool,
+    #[cfg(feature = "canvas")]
+    canvas_pointer_moved: bool,
+    #[cfg(feature = "slider")]
+    slider: bool,
+    #[cfg(feature = "scroll")]
+    scrollbar: bool,
+    #[cfg(feature = "virtual-list")]
+    items_repeater_scrollbar: bool,
+    #[cfg(feature = "color-picker")]
+    color_picker: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct WindowsWin32ViewInputRoute {
     shared_runtime: crate::native::NativeViewInputRuntime,
     _invalidation_binding: Option<crate::native::UiInvalidationBinding>,
-    shared_text_drag_active: bool,
-    #[cfg(feature = "canvas")]
-    shared_canvas_pointer_drag_active: bool,
-    #[cfg(feature = "canvas")]
-    shared_canvas_pointer_drag_moved: bool,
-    #[cfg(feature = "slider")]
-    shared_slider_drag_active: bool,
-    #[cfg(feature = "scroll")]
-    shared_scrollbar_drag_active: bool,
-    #[cfg(feature = "virtual-list")]
-    shared_items_repeater_scrollbar_drag_active: bool,
-    #[cfg(feature = "color-picker")]
-    shared_color_picker_drag_active: bool,
+    drag: WindowsDragState,
     pending_utf16_high_surrogate: Option<u16>,
     pending_draw_plan: Option<NativeDrawPlan>,
     /// Renderer resources shared by text measurement and the window's
@@ -29,46 +34,43 @@ pub struct WindowsWin32ViewInputRoute {
 }
 
 pub(crate) fn windows_win32_view_input_route(
-    runtime: &crate::native::NativeViewInputRuntime,
+    runtime: crate::native::NativeViewInputRuntime,
 ) -> Option<WindowsWin32ViewInputRoute> {
     runtime
-        .backend_runtime()
+        .into_backend_runtime()
         .map(WindowsWin32ViewInputRoute::from_shared_runtime)
 }
 
 pub(crate) fn resolve_windows_win32_view_smoke_input(
     hwnd: windows_sys::Win32::Foundation::HWND,
     input: &crate::NativeViewSmokeInput,
-) -> crate::NativeViewSmokeInput {
-    let points = window_view_input_routes().lock().ok().and_then(|routes| {
-        routes
-            .iter()
-            .find(|record| record.hwnd == hwnd as isize)
-            .and_then(|record| match input {
-                crate::NativeViewSmokeInput::ClickWidget(widget)
-                | crate::NativeViewSmokeInput::DragWidget(widget) => record
-                    .route
-                    .shared_runtime
-                    .native_proof_widget_points(*widget),
-                _ => None,
-            })
-    });
-    match (input, points) {
-        (crate::NativeViewSmokeInput::ClickWidget(_), Some((point, _, _))) => {
-            crate::NativeViewSmokeInput::Click(point)
-        }
-        (crate::NativeViewSmokeInput::DragWidget(_), Some((_, start, end))) => {
-            crate::NativeViewSmokeInput::Drag { start, end }
-        }
-        (crate::NativeViewSmokeInput::ClickWidget(_), None) => {
-            crate::NativeViewSmokeInput::Click(crate::Point { x: 0, y: 0 })
-        }
-        (crate::NativeViewSmokeInput::DragWidget(_), None) => crate::NativeViewSmokeInput::Drag {
-            start: crate::Point { x: 0, y: 0 },
-            end: crate::Point { x: 0, y: 0 },
-        },
-        _ => input.clone(),
-    }
+) -> ZsuiResult<crate::NativeViewSmokeInput> {
+    use crate::NativeViewSmokeInput as Input;
+    let (Input::ClickWidget(widget) | Input::DragWidget(widget)) = input else {
+        return Ok(input.clone());
+    };
+    let (point, start, end) = window_view_input_routes()
+        .lock()
+        .expect("window view input route registry should not be poisoned")
+        .iter()
+        .find(|record| record.hwnd == hwnd as isize)
+        .and_then(|record| {
+            record
+                .route
+                .shared_runtime
+                .native_proof_widget_points(*widget)
+        })
+        .ok_or_else(|| {
+            ZsuiError::host(
+                "native_window_smoke_input",
+                format!("no visible hit target for widget {}", widget.0),
+            )
+        })?;
+    Ok(if matches!(input, Input::ClickWidget(_)) {
+        Input::Click(point)
+    } else {
+        Input::Drag { start, end }
+    })
 }
 
 impl WindowsWin32ViewInputRoute {
@@ -128,7 +130,7 @@ impl WindowsWin32ViewInputRoute {
 
     fn from_shared_runtime(mut shared_runtime: crate::native::NativeViewInputRuntime) -> Self {
         let text_resources = WindowsGdiResourceCache::default();
-        shared_runtime.set_text_shaping_backend(
+        let measured = shared_runtime.set_text_shaping_backend(
             crate::windows_gdi_renderer::windows_gdi_text_shaping_backend_with_resources(
                 text_resources.clone(),
             ),
@@ -139,26 +141,19 @@ impl WindowsWin32ViewInputRoute {
         shared_runtime.set_menu_flyout_open_delay(windows_menu_flyout_open_delay());
         shared_runtime.defer_app_command_execution();
         shared_runtime.defer_ui_command_execution();
+        let pending_draw_plan = if measured {
+            shared_runtime.current_composed_draw_plan()
+        } else {
+            None
+        };
         Self {
             resource_policy: shared_runtime.resource_policy(),
             view_suspended: shared_runtime.is_view_suspended(),
             shared_runtime,
             _invalidation_binding: None,
-            shared_text_drag_active: false,
-            #[cfg(feature = "canvas")]
-            shared_canvas_pointer_drag_active: false,
-            #[cfg(feature = "canvas")]
-            shared_canvas_pointer_drag_moved: false,
-            #[cfg(feature = "slider")]
-            shared_slider_drag_active: false,
-            #[cfg(feature = "scroll")]
-            shared_scrollbar_drag_active: false,
-            #[cfg(feature = "virtual-list")]
-            shared_items_repeater_scrollbar_drag_active: false,
-            #[cfg(feature = "color-picker")]
-            shared_color_picker_drag_active: false,
+            drag: WindowsDragState::default(),
             pending_utf16_high_surrogate: None,
-            pending_draw_plan: None,
+            pending_draw_plan,
             text_resources,
             quit_requested: false,
             #[cfg(feature = "window-chrome")]
@@ -623,6 +618,7 @@ pub fn set_windows_win32_window_view_input_route(
     if let Some(record) = routes.iter_mut().find(|record| record.hwnd == hwnd_value) {
         record.route = route;
         record.report = WindowsWin32ViewInputDispatchReport::default();
+        record.handled_pointer_events = 0;
     } else {
         let report = WindowsWin32ViewInputDispatchReport {
             hit_target_count: route.hit_target_count(),
@@ -632,6 +628,7 @@ pub fn set_windows_win32_window_view_input_route(
             hwnd: hwnd_value,
             route,
             report,
+            handled_pointer_events: 0,
         });
     }
     drop(routes);
@@ -711,6 +708,17 @@ pub fn clear_windows_win32_window_view_input_routes() {
         .lock()
         .expect("completed window view input report registry should not be poisoned")
         .clear();
+}
+
+/// The cumulative report's handled bit also includes unrelated messages.
+/// Compare only accepted down/up events around a synchronous scripted click.
+pub(crate) fn handled_pointer_events(hwnd: HWND) -> usize {
+    window_view_input_routes()
+        .lock()
+        .expect("window view input route registry should not be poisoned")
+        .iter()
+        .find(|record| record.hwnd == hwnd as isize)
+        .map_or(0, |record| record.handled_pointer_events)
 }
 
 pub fn windows_win32_window_view_input_report(
@@ -1015,6 +1023,10 @@ pub fn sync_windows_win32_window_view_visibility(hwnd: HWND, visible: bool) -> b
             record.route.background_poll_interval_ms(),
         )
     };
+    #[cfg(feature = "windows-direct2d")]
+    if let Some(services) = window_services(hwnd) {
+        services.suspend_renderer(released);
+    }
     if released {
         clear_windows_win32_window_draw_plan(hwnd);
     } else if let Some(draw_plan) = draw_plan {
@@ -1069,6 +1081,28 @@ pub fn dispatch_windows_win32_window_view_pointer_move_with_modifiers(
     dispatch_windows_win32_window_view_input(hwnd, |route| {
         route.dispatch_pointer_move_with_modifiers(point, modifiers)
     })
+}
+
+fn dispatch_windows_frame_pointer_move(
+    hwnd: HWND,
+    point: crate::Point,
+    modifiers: crate::ZsPointerModifiers,
+) -> Option<WindowsWin32ViewInputDispatchReport> {
+    track_windows_win32_shell_pointer_leave(hwnd);
+    let mut request_frame = false;
+    let report = dispatch_windows_win32_window_view_input(hwnd, |route| {
+        let (report, pending) = route
+            .shared_runtime
+            .dispatch_frame_pointer_move(point, modifiers);
+        request_frame = pending;
+        #[cfg(feature = "resize")]
+        route.update_resize_cursor(point);
+        route.adapt_shared_report(report, WindowsSharedInputKind::PointerMove)
+    });
+    if request_frame {
+        request_windows_frame(hwnd);
+    }
+    report
 }
 
 pub fn dispatch_windows_win32_window_view_pointer_leave(
@@ -1330,6 +1364,58 @@ fn windows_win32_window_focused_target_accepts_text_input(hwnd: HWND) -> bool {
         .is_some_and(|record| record.route.focused_target_accepts_text_input())
 }
 
+fn handle_windows_view_wake(hwnd: HWND) {
+    let (command, pending) = {
+        let routes = window_view_input_routes()
+            .lock()
+            .expect("window view input route registry should not be poisoned");
+        let Some(record) = routes.iter().find(|record| record.hwnd == hwnd as isize) else {
+            return;
+        };
+        let runtime = &record.route.shared_runtime;
+        (
+            runtime.has_invalidation_command(),
+            runtime.frame_rebuild_pending(),
+        )
+    };
+    if pending {
+        request_windows_frame(hwnd);
+    }
+    if command {
+        dispatch_windows_win32_window_view_input(hwnd, |route| {
+            let report = route
+                .shared_runtime
+                .dispatch_invalidation_command()
+                .unwrap_or_default();
+            route.adapt_shared_report(report, WindowsSharedInputKind::AppCommand)
+        });
+    }
+}
+
+/// Do not run command executors or modal services inside WM_PAINT.
+fn take_windows_view_frame(hwnd: HWND) -> Option<NativeDrawPlan> {
+    let (plan, interval) = {
+        let mut routes = window_view_input_routes()
+            .lock()
+            .expect("window view input route registry should not be poisoned");
+        let record = routes
+            .iter_mut()
+            .find(|record| record.hwnd == hwnd as isize)?;
+        let shared = record.route.shared_runtime.refresh_invalidated_frame()?;
+        let report = record
+            .route
+            .adapt_shared_report(shared, WindowsSharedInputKind::Background);
+        record.report.merge(report);
+        (
+            record.route.take_pending_draw_plan(),
+            record.route.background_poll_interval_ms(),
+        )
+    };
+    sync_windows_win32_live_view_poll_timer(hwnd, interval);
+    plan
+}
+
+/// Explicit synchronous refresh for callers that drive the host manually.
 pub fn refresh_windows_win32_window_invalidated_view(
     hwnd: HWND,
 ) -> Option<WindowsWin32ViewInputDispatchReport> {
@@ -1382,6 +1468,9 @@ fn dispatch_windows_win32_window_view_input_with_quit_policy(
             .expect("window view input route registry should not be poisoned");
         let record = routes.iter_mut().find(|record| record.hwnd == hwnd_value)?;
         let report = dispatch(&mut record.route);
+        if report.handled && (report.pointer_down_count > 0 || report.pointer_up_count > 0) {
+            record.handled_pointer_events = record.handled_pointer_events.wrapping_add(1);
+        }
         let draw_plan = record.route.take_pending_draw_plan();
         let quit_requested = record.route.take_quit_requested();
         #[cfg(feature = "window-chrome")]

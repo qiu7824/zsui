@@ -68,7 +68,6 @@ mod application_tests;
 mod memo_tests;
 #[cfg(all(
     test,
-    feature = "rust-text",
     feature = "label",
     feature = "tooltip",
     feature = "accessibility"

@@ -30,6 +30,8 @@ struct WindowsWindowServices {
     desktop: RefCell<Option<Rc<WindowsDesktopLayer>>>,
     #[cfg(feature = "windows-direct2d")]
     direct2d: RefCell<Option<direct2d::Direct2dPainter>>,
+    #[cfg(feature = "windows-direct2d")]
+    rendering_suspended: Cell<bool>,
     #[cfg(feature = "window-chrome")]
     caption_metrics: Cell<Option<crate::CaptionMetrics>>,
     #[cfg(feature = "window-chrome")]
@@ -77,6 +79,8 @@ impl WindowsWindowServices {
             desktop: RefCell::new(None),
             #[cfg(feature = "windows-direct2d")]
             direct2d: RefCell::new(None),
+            #[cfg(feature = "windows-direct2d")]
+            rendering_suspended: Cell::new(false),
             #[cfg(feature = "window-chrome")]
             caption_metrics: Cell::new(None),
             #[cfg(feature = "window-chrome")]
@@ -336,6 +340,16 @@ impl WindowsWindowServices {
     }
 
     #[cfg(feature = "windows-direct2d")]
+    fn suspend_renderer(&self, suspended: bool) {
+        self.rendering_suspended.set(suspended);
+        if suspended {
+            if let Ok(mut painter) = self.direct2d.try_borrow_mut() {
+                painter.take();
+            }
+        }
+    }
+
+    #[cfg(feature = "windows-direct2d")]
     fn paint_direct2d(
         &self,
         target: windows_sys::Win32::Graphics::Gdi::HDC,
@@ -343,6 +357,9 @@ impl WindowsWindowServices {
         height: u32,
         capture: bool,
     ) -> ZsuiResult<()> {
+        if self.rendering_suspended.get() {
+            return Ok(());
+        }
         let configuration = self.integration.borrow().clone();
         let Ok(mut painter) = self.direct2d.try_borrow_mut() else {
             return Ok(());
@@ -367,13 +384,19 @@ impl WindowsWindowServices {
             surface.resources,
             transparent,
         )?;
-        unsafe {
+        let result = unsafe {
             if capture {
                 renderer.copy_to_dc(target)
             } else {
                 renderer.present(self.hwnd, target, transparent)
             }
+        };
+        // A reentrant visibility change during presentation cannot borrow
+        // the painter until the active render operation has returned.
+        if self.rendering_suspended.get() {
+            painter.take();
         }
+        result
     }
 
     fn sync_native_hosts(&self) -> ZsuiResult<()> {
@@ -566,9 +589,6 @@ fn window_services(hwnd: HWND) -> Option<Rc<WindowsWindowServices>> {
 fn sync_windows_native_hosts(hwnd: HWND) {
     if let Some(services) = window_services(hwnd) {
         if let Err(error) = services.sync_native_hosts() {
-            services.record_error(error);
-        }
-        if let Err(error) = services.present_layered() {
             services.record_error(error);
         }
     } else if !unsafe {

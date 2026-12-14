@@ -9,11 +9,15 @@ one font or one Latin sentence looks acceptable.
 
 ## Production text mechanism
 
-`ZsRustTextEngine` is the ZSUI-owned portable text context selected by the
-default Win32 host. It is not a
-wrapper around a single font and it is not a proof runner embedded in an app.
-One application/window renderer owns the context explicitly; there is no
-process-global mutable font or widget registry.
+Windows uses DirectWrite by default. The same native layout settings drive
+measurement, rasterization, caret positions, selection and IME geometry.
+The editor translates UTF-16 positions at grapheme boundaries to the shared
+Rust scalar indices. DirectWrite uses a per-window scratch bitmap of at most
+512 × 64 BGRA pixels (128 KiB) on the production path. Each text run keeps
+one layout across tiles. The window still presents one buffered update.
+
+The portable `ZsRustTextEngine` remains available through `windows-rust-text`
+and Linux Lite. Each renderer owns its text context. Its pipeline follows.
 
 ```text
 TextStyle + text + constraints + DPI
@@ -82,15 +86,24 @@ caret/selection geometry; it no longer constructs a second `FontSystem`,
 | Cargo feature | Layout and raster source | Presentation |
 | --- | --- | --- |
 | `windows-gdi` | Bounded GDI fallback | Existing buffered Win32 DIB |
-| `windows-directwrite` | Opt-in system comparison/oracle | Existing buffered Win32 DIB |
-| `windows-rust-text` | Default ZSUI Rust pipeline using HarfRust, skrifa and Swash | Existing buffered Win32 DIB |
+| `windows-host` | Win32 host and GDI fallback without an additional text engine | Existing buffered Win32 DIB |
+| `windows-win32` | `windows-host` plus `windows-directwrite`, selected by `window` and `desktop-native` | Existing buffered Win32 DIB |
+| `windows-directwrite` | Windows system text implementation and comparison reference | Existing buffered Win32 DIB |
+| `windows-rust-text` | Optional ZSUI Rust pipeline using HarfRust, skrifa and Swash | Existing buffered Win32 DIB |
 | `windows-font-sharing` | Experimental read-only font mappings shared across windows on one UI thread | Opt-in addition to `windows-rust-text`; not part of defaults or `full` |
 | `linux-direct-lite` | The same retained ZSUI Rust pipeline | Final tiny-skia/Softbuffer surface |
 | `rust-text-proof` | Development-only proof data/functions on top of `rust-text` | No application presentation |
 | `windows-text-proof` | DirectWrite reference plus `rust-text-proof` | PNG, JSON and SVG evidence |
 
-The Rust path does not add a WebView, DirectWrite/Direct2D application runtime
-or global control registry. Ordinary Windows paint borrows the final buffered
+Cargo features are additive. If both renderers are selected, an explicit
+`windows-rust-text` takes priority, followed by DirectWrite and GDI.
+For a Windows Rust-only build use `default-features = false` and
+`features = ["windows-host", "windows-rust-text", "button", "label"]`.
+The `windows-host` switch by itself provides the GDI/Uniscribe fallback.
+Use `window` for the usual portable application and `windows-win32` for
+an explicitly Windows-only application with DirectWrite.
+
+The optional Rust renderer borrows the final buffered
 DIB for direct Rust text composition; other DCs and complex clips use a
 scratch tile capped at 128 KiB. GDI remains the fallback for unsupported
 overflowing ellipsis behavior. The platform adapter selects the Windows
@@ -175,7 +188,7 @@ Each case emits:
 - `geometry-diff.json` and `geometry-overlay.svg` for structural comparison;
 - `directwrite.png`, `rust-subpixel.png` and `pixel-difference.png` for final
   raster comparison;
-- `rust-outline.svg` for outline inspection independent of antialiasing.
+- `rust-outlines.svg` for outline inspection independent of antialiasing.
 
 `summary.json` aggregates the entire matrix. The reference PNG is rendered by
 DirectWrite into a real Windows DIB; it is not produced from the Rust draw
@@ -217,9 +230,9 @@ faces and glyph IDs but retains an origin difference of 1.116 px. Matched
 advances differ by at most 0.0011 px. Maximum pixel
 difference is 8.47%, and the largest matched-origin delta is 5.342 px after the
 different fallback face changes earlier advances. These numbers are development
-evidence, not production telemetry or a completion claim. Windows currently
-selects the Rust backend by default; DirectWrite remains the independent proof
-oracle, and these five cases remain explicit gaps rather than parity claims.
+evidence. The five differences remain tracked for the optional Rust backend.
+The reference always draws to a single DirectWrite bitmap, independent of
+the production tile size.
 
 ## Font matching rule
 

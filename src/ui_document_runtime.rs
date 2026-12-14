@@ -12,6 +12,7 @@ use std::collections::BTreeSet;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::ui_document::theme_color_token;
 #[cfg(feature = "password-box")]
 use crate::ui_document::UiSecretValues;
 #[cfg(feature = "menu-flyout")]
@@ -30,7 +31,7 @@ use crate::ProgressRange;
 use crate::SliderRange;
 #[cfg(feature = "number-box")]
 use crate::ZsNumberRange;
-use crate::{column, row, Dp, ThemeColorToken, ViewNode};
+use crate::{column, row, Dp, ViewNode};
 #[cfg(feature = "label")]
 use crate::{SemanticTextStyle, TextRole};
 #[cfg(feature = "progress-ring")]
@@ -435,6 +436,27 @@ fn compile_node<Msg: Clone + 'static>(
             )
         })
         .collect::<Result<Vec<_>, _>>()?;
+    compile_component(
+        node,
+        children,
+        properties,
+        mapper,
+        #[cfg(feature = "password-box")]
+        secure,
+    )
+}
+
+// The feature-complete match has a large debug stack frame. Enter it only
+// after all descendants have returned, so its temporaries never accumulate
+// with tree depth on the UI thread.
+#[inline(never)]
+fn compile_component<Msg: Clone + 'static>(
+    node: &UiNode,
+    children: Vec<ViewNode<Msg>>,
+    properties: &BTreeMap<String, Value>,
+    mapper: &UiDocumentActionMapper<Msg>,
+    #[cfg(feature = "password-box")] secure: Option<&UiDocumentSecureContext<'_, Msg>>,
+) -> Result<ViewNode<Msg>, UiDocumentRuntimeError> {
     let mut view = match node.component.as_str() {
         "stack" => match node.layout.direction.unwrap_or(UiAxis::Vertical) {
             UiAxis::Horizontal => row(children),
@@ -1207,6 +1229,23 @@ fn compile_node<Msg: Clone + 'static>(
             }
             let presentation = string_property(node, properties, "presentation", "standard");
             let icon = optional_semantic_icon_property(node, properties, "icon")?;
+            if !children.is_empty() && !matches!(presentation.as_str(), "standard" | "primary") {
+                return Err(invalid_resolved_property(
+                    node,
+                    "presentation",
+                    "a content slot requires a standard or primary button",
+                ));
+            }
+            let scale = property_value(node, properties, "pressed_scale")
+                .and_then(|value| value.as_f64())
+                .unwrap_or(1.0);
+            if !(0.001..=1.0).contains(&scale) {
+                return Err(invalid_resolved_property(
+                    node,
+                    "pressed_scale",
+                    "expected 0.001 to 1",
+                ));
+            }
             let mut control = match presentation.as_str() {
                 "standard" if icon.is_none() => crate::button(label),
                 "primary" if icon.is_none() => crate::primary_button(label),
@@ -1246,6 +1285,12 @@ fn compile_node<Msg: Clone + 'static>(
                 }
             }
             .enabled(bool_property(node, properties, "enabled", true));
+            if let Some(content) = children.into_iter().next() {
+                control = control.with_button_content(content);
+            }
+            if scale < 1.0 {
+                control = control.with_pressed_scale((scale * 1000.0).round() as u16);
+            }
             if let Some(binding) = node.action_bindings.get("click") {
                 control = control.on_click(mapper.map(UiDocumentAction {
                     node_id: node.id.as_str().to_owned(),
@@ -1322,30 +1367,37 @@ fn compile_node<Msg: Clone + 'static>(
             control
         }
         #[cfg(feature = "textbox")]
-        "textbox" if bool_property(node, properties, "multiline", false) => {
-            let mut control = crate::text_editor(string_property(node, properties, "value", ""));
-            if let Some(placeholder) = optional_string_property(node, properties, "placeholder") {
-                control = control.placeholder(placeholder);
-            }
-            if let Some(binding) = node.action_bindings.get("change") {
-                let mapper = mapper.clone();
-                let node_id = node.id.as_str().to_owned();
-                let binding = binding.clone();
-                let property_binding = node.property_bindings.get("value").cloned();
-                control = control.on_change_with(move |value| {
-                    mapper.map(UiDocumentAction {
-                        node_id: node_id.clone(),
-                        binding: binding.clone(),
-                        property_binding: property_binding.clone(),
-                        payload: Value::String(value),
-                    })
-                });
-            }
-            control
-        }
-        #[cfg(feature = "textbox")]
         "textbox" => {
-            let mut control = crate::textbox(string_property(node, properties, "value", ""));
+            let value = string_property(node, properties, "value", "");
+            let mut control = if bool_property(node, properties, "multiline", false) {
+                crate::text_editor(value)
+            } else {
+                crate::textbox(value)
+            };
+            if let Some(radius) = property_value(node, properties, "corner_radius") {
+                let radius = radius
+                    .as_f64()
+                    .filter(|n| crate::ui_document::valid_corner_radius(*n))
+                    .ok_or_else(|| {
+                        invalid_resolved_property(node, "corner_radius", "expected 0 to 4096 DP")
+                    })?;
+                control = control.radius(Dp::new(radius as f32));
+            }
+            let border = node
+                .theme_tokens
+                .get("border")
+                .and_then(|v| theme_color_token(v));
+            let focus = node
+                .theme_tokens
+                .get("focus_border")
+                .and_then(|v| theme_color_token(v));
+            if border.is_some() || focus.is_some() {
+                let mut skin = crate::Appearance::default();
+                skin.states.normal.border_role = border.map(crate::view::color_role_for_token);
+                skin.states.focus_visible.border_role =
+                    focus.map(crate::view::color_role_for_token);
+                control = control.appearance(skin);
+            }
             if let Some(placeholder) = optional_string_property(node, properties, "placeholder") {
                 control = control.placeholder(placeholder);
             }
@@ -1826,7 +1878,7 @@ fn document_menu_flyout(
                         label,
                         enabled,
                         menu: crate::MenuSpec {
-                            #[cfg(feature = "custom-icons")]
+                            #[cfg(feature = "static-icons")]
                             command_icons: Vec::new(),
                             id: Some(id),
                             title: None,
@@ -1848,7 +1900,7 @@ fn document_menu_flyout(
             )
         })?;
     Ok(crate::MenuSpec {
-        #[cfg(feature = "custom-icons")]
+        #[cfg(feature = "static-icons")]
         command_icons: Vec::new(),
         id: Some(node.id.as_str().to_owned()),
         title: None,
@@ -1871,7 +1923,7 @@ fn document_positive_extent(
     Ok(Dp::new(value as f32))
 }
 
-#[cfg(any(feature = "teaching-tip", feature = "scroll"))]
+#[cfg(any(feature = "teaching-tip", feature = "scroll", feature = "icon"))]
 fn node_has_property_source(node: &UiNode, property: &str) -> bool {
     node.properties.contains_key(property)
         || node.property_bindings.contains_key(property)
@@ -3504,6 +3556,26 @@ fn document_items_repeater<Msg: Clone + 'static>(
 }
 
 #[cfg(feature = "list")]
+fn decorative_list_item(row: &UiNode) -> bool {
+    fn decorative(node: &UiNode) -> bool {
+        matches!(
+            node.component.as_str(),
+            "stack" | "grid" | "border" | "text" | "icon"
+        ) && node.action_bindings.is_empty()
+            && node
+                .children
+                .iter()
+                .all(|c| c.accessibility.is_none() && decorative(c))
+    }
+    row.accessibility
+        .as_ref()
+        .and_then(|spec| spec.role.as_ref())
+        .and_then(|role| role.parse::<crate::ZsAccessibilityRole>().ok())
+        == Some(crate::ZsAccessibilityRole::ListItem)
+        && decorative(row)
+}
+
+#[cfg(feature = "list")]
 fn document_list<Msg: Clone + 'static>(
     node: &UiNode,
     properties: &BTreeMap<String, Value>,
@@ -3529,7 +3601,21 @@ fn document_list<Msg: Clone + 'static>(
                 })
         })
         .transpose()?;
-    let mut control = crate::list(children, |child| child).selected_index(selected_index);
+    let mut control = crate::list(node.children.iter().zip(children), |(row, view)| {
+        if decorative_list_item(row) {
+            view.with_list_item_content()
+        } else {
+            view
+        }
+    })
+    .selected_index(selected_index);
+    if let Some(color) = node
+        .theme_tokens
+        .get("selection_border")
+        .and_then(|v| theme_color_token(v))
+    {
+        control = control.with_selection_border(color);
+    }
     if let Some(binding) = node.action_bindings.get("select") {
         let mapper = mapper.clone();
         let node_id = node.id.as_str().to_owned();
@@ -5248,39 +5334,9 @@ fn semantic_text_style(
     Ok(style)
 }
 
-fn theme_color_token(token: &str) -> Option<ThemeColorToken> {
-    match token {
-        "surface" => Some(ThemeColorToken::Surface),
-        "surface.raised" => Some(ThemeColorToken::SurfaceRaised),
-        "text.primary" => Some(ThemeColorToken::TextPrimary),
-        "text.secondary" => Some(ThemeColorToken::TextSecondary),
-        "accent" => Some(ThemeColorToken::Accent),
-        "control" => Some(ThemeColorToken::Control),
-        "border" => Some(ThemeColorToken::Border),
-        "accent.text" => Some(ThemeColorToken::AccentText),
-        "success" => Some(ThemeColorToken::Success),
-        "warning" => Some(ThemeColorToken::Warning),
-        "danger" => Some(ThemeColorToken::Danger),
-        _ => None,
-    }
-}
-
 #[cfg(any(feature = "icon", feature = "label"))]
 fn color_role(token: &str) -> Option<ColorRole> {
-    match token {
-        "surface" => Some(ColorRole::Surface),
-        "surface.raised" => Some(ColorRole::SurfaceRaised),
-        "text.primary" => Some(ColorRole::PrimaryText),
-        "text.secondary" => Some(ColorRole::SecondaryText),
-        "accent" => Some(ColorRole::Accent),
-        "control" => Some(ColorRole::Control),
-        "border" => Some(ColorRole::Border),
-        "accent.text" => Some(ColorRole::AccentText),
-        "success" => Some(ColorRole::Success),
-        "warning" => Some(ColorRole::Warning),
-        "danger" => Some(ColorRole::Danger),
-        _ => None,
-    }
+    theme_color_token(token).map(crate::view::color_role_for_token)
 }
 
 #[cfg(test)]
@@ -5845,6 +5901,49 @@ mod tests {
             viewport.kind,
             crate::ViewNodeKind::Scroll { offset_y, .. } if offset_y.0 > 0.0
         ));
+    }
+
+    #[test]
+    fn nested_document_compiles_on_a_desktop_main_thread_stack() {
+        // Exercise the feature-complete debug binary's ordinary Windows stack
+        // budget. The test harness otherwise supplies a larger worker stack.
+        let mut root = serde_json::json!({"id": "leaf", "component": "stack"});
+        for level in 0..16 {
+            root = serde_json::json!({
+                "id": format!("level-{level}"), "component": "stack", "children": [root]
+            });
+        }
+        let document = UiDocument::from_json(
+            &serde_json::json!({"schema_version": 1, "root": root}).to_string(),
+        )
+        .unwrap();
+        std::thread::Builder::new()
+            .stack_size(1024 * 1024)
+            .spawn(move || {
+                let view = ui_document_view_with(
+                    &document,
+                    &UiBindingSchema::default(),
+                    &BTreeMap::new(),
+                    |_| (),
+                )
+                .unwrap();
+                let mut node = &view;
+                for _ in 0..16 {
+                    assert_eq!(node.children.len(), 1);
+                    node = &node.children[0];
+                }
+                assert_eq!(
+                    node.id,
+                    Some(
+                        crate::ui_document::UiNodeId::new("leaf")
+                            .unwrap()
+                            .widget_id()
+                    )
+                );
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 
     #[test]
@@ -8490,6 +8589,119 @@ mod tests {
                 payload: Value::Null,
             })]
         );
+    }
+
+    #[cfg(all(feature = "label", feature = "button", feature = "icon"))]
+    #[test]
+    fn button_face_checks_nested_semantics_and_resolved_scale() {
+        let mut document =
+            UiDocument::from_json(include_str!("../examples/ui-documents/save-card.json")).unwrap();
+        let mut bindings: UiBindingSchema = serde_json::from_str(include_str!(
+            "../examples/ui-documents/save-card.bindings.json"
+        ))
+        .unwrap();
+        let features = UiFeatureSet::compiled();
+        assert!(document.validate(&features, &bindings).is_valid());
+        document.root.properties.remove("pressed_scale");
+        document
+            .root
+            .property_bindings
+            .insert("pressed_scale".into(), "scale".into());
+        bindings
+            .properties
+            .insert("scale".into(), crate::ui_document::UiValueType::Number);
+        assert!(ui_document_view(
+            &document,
+            &bindings,
+            &BTreeMap::from([("scale".into(), serde_json::json!(1.2))]),
+            |_| ()
+        )
+        .is_err());
+        let child = &mut document.root.children[0].children[1].children[0];
+        child.component = "button".into();
+        child.properties = BTreeMap::from([("label".into(), serde_json::json!("Nested"))]);
+        let report = document.validate(&features, &bindings);
+        assert!(report
+            .diagnostics
+            .iter()
+            .any(|d| d.path == "$.root.children[0].children[1].children[0]"
+                && d.message.contains("decorative")));
+    }
+
+    #[cfg(feature = "textbox")]
+    #[test]
+    fn textbox_skin_validates_role_tokens_and_bound_radius() {
+        use crate::ui_document::{UiDiagnosticCode, UiValueType};
+        let mut doc=UiDocument::from_json(r#"{"schema_version":1,"root":{"id":"note","component":"textbox","theme_tokens":{"focus_border":"custom.missing","selection_border":"accent"},"properties":{"corner_radius":-1}}}"#).unwrap();
+        let schema = UiBindingSchema::default();
+        let features = UiFeatureSet::compiled();
+        let diagnostics = doc.validate(&features, &schema).diagnostics;
+        for slot in ["focus_border", "selection_border"] {
+            assert!(diagnostics
+                .iter()
+                .any(|d| d.code == UiDiagnosticCode::InvalidThemeToken
+                    && d.path == format!("$.root.theme_tokens.{slot}")));
+        }
+        assert!(diagnostics
+            .iter()
+            .any(|d| d.path == "$.root.properties.corner_radius"));
+        doc.root.theme_tokens.clear();
+        doc.root.properties.clear();
+        doc.root
+            .property_bindings
+            .insert("corner_radius".into(), "radius".into());
+        let mut schema = schema;
+        schema
+            .properties
+            .insert("radius".into(), UiValueType::Number);
+        assert!(doc.validate(&features, &schema).is_valid());
+        for (value, valid) in [
+            (-1, false),
+            (0, true),
+            (12, true),
+            (4096, true),
+            (4097, false),
+        ] {
+            let values = BTreeMap::from([("radius".into(), serde_json::json!(value))]);
+            assert_eq!(
+                validate_ui_document_binding_values(&doc, &schema, &values).is_valid(),
+                valid
+            );
+            assert_eq!(
+                ui_document_view(&doc, &schema, &values, |_| ()).is_ok(),
+                valid
+            );
+        }
+    }
+
+    #[cfg(all(feature = "label", feature = "list", feature = "button"))]
+    #[test]
+    fn list_row_chrome_keeps_nested_controls_interactive() {
+        let doc=UiDocument::from_json(r#"{"schema_version":1,"root":{"id":"items","component":"list","theme_tokens":{"selection_border":"accent"},
+          "children":[{"id":"item","component":"stack","accessibility":{"role":"list_item"},"children":[{"id":"inner","component":"button","properties":{"label":"Open"},"action_bindings":{"click":"open"}}]}]}}"#).unwrap();
+        let mut schema = UiBindingSchema::default();
+        schema
+            .actions
+            .insert("open".into(), crate::ui_document::UiValueType::Null);
+        let mut view = ui_document_view(&doc, &schema, &BTreeMap::new(), |action| action).unwrap();
+        view.layout(&mut crate::ViewLayoutCx::new(
+            crate::Rect {
+                x: 0,
+                y: 0,
+                width: 320,
+                height: 100,
+            },
+            crate::Dpi::standard(),
+        ));
+        let inner = doc.root.children[0].children[0].id.widget_id();
+        let target = view
+            .interaction_plan()
+            .hit_target_for_widget(inner)
+            .unwrap();
+        assert_eq!(target.kind, crate::ViewHitTargetKind::Button);
+        let mut events = crate::ViewEventCx::new();
+        view.event(&mut events, &crate::ViewEvent::Click { widget: inner });
+        assert_eq!(events.into_messages()[0].binding, "open");
     }
 
     #[cfg(feature = "info-bar")]

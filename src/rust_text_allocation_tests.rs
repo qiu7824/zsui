@@ -1,97 +1,21 @@
 use super::*;
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::cell::Cell;
-
-struct AllocationProbe;
-
-thread_local! {
-    static ALLOCATIONS: Cell<Option<usize>> = const { Cell::new(None) };
-    static RETAINED_BYTES:Cell<Option<isize>>=const{Cell::new(None)};
-}
-
-fn retained(delta: isize) {
-    let _ = RETAINED_BYTES.try_with(|counter| {
-        if let Some(bytes) = counter.get() {
-            counter.set(Some(bytes + delta));
-        }
-    });
-}
-
-fn allocated() {
-    let _ = ALLOCATIONS.try_with(|counter| {
-        if let Some(count) = counter.get() {
-            counter.set(Some(count + 1));
-        }
-    });
-}
-
-// Test-only instrumentation delegates every request to the process allocator.
-// Counts are opt-in and local to the measuring thread, so unrelated native
-// and parallel tests cannot contaminate the assertion.
-unsafe impl GlobalAlloc for AllocationProbe {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        allocated();
-        retained(layout.size() as isize);
-        unsafe { System.alloc(layout) }
-    }
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        allocated();
-        retained(layout.size() as isize);
-        unsafe { System.alloc_zeroed(layout) }
-    }
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
-        allocated();
-        retained(size as isize - layout.size() as isize);
-        unsafe { System.realloc(ptr, layout, size) }
-    }
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        retained(-(layout.size() as isize));
-        unsafe { System.dealloc(ptr, layout) }
-    }
-}
-
-#[global_allocator]
-static ALLOCATOR: AllocationProbe = AllocationProbe;
-
-struct Counting;
-impl Drop for Counting {
-    fn drop(&mut self) {
-        ALLOCATIONS.with(|counter| counter.set(None));
-        RETAINED_BYTES.with(|counter| counter.set(None));
-    }
-}
-
-pub(crate) struct AllocationReport {
-    pub allocations: usize,
-    pub retained_bytes: usize,
-}
-pub(crate) fn measure_retained<T>(build: impl FnOnce() -> T) -> (T, AllocationReport) {
-    ALLOCATIONS.with(|counter| counter.set(Some(0)));
-    RETAINED_BYTES.with(|counter| counter.set(Some(0)));
-    let guard = Counting;
-    let value = build();
-    let report = AllocationReport {
-        allocations: ALLOCATIONS.with(|counter| counter.get().unwrap()),
-        retained_bytes: RETAINED_BYTES.with(|counter| counter.get().unwrap().max(0) as usize),
-    };
-    drop(guard);
-    (value, report)
-}
 
 #[test]
 fn retained_layout_hits_do_not_allocate_text_or_font_keys() {
     let mut engine = ZsRustTextEngine::new();
     let style = TextStyle::line("sans-serif", 14.0, Color::rgb(0, 0, 0));
     let first = engine.layout("Retained 中文 العربية", &style, 640, 48, 1.0);
-    ALLOCATIONS.with(|counter| counter.set(Some(0)));
-    let guard = Counting;
-    for _ in 0..100 {
-        let cached = engine.layout("Retained 中文 العربية", &style, 640, 48, 1.0);
-        assert!(Arc::ptr_eq(&first, &cached));
-    }
-    let count = ALLOCATIONS.with(|counter| counter.get().unwrap());
-    drop(guard);
-    assert_eq!(count, 0, "cache hits must borrow text and family names");
+    let (_, stats) = crate::test_allocations::measure_retained(|| {
+        for _ in 0..100 {
+            let cached = engine.layout("Retained 中文 العربية", &style, 640, 48, 1.0);
+            assert!(Arc::ptr_eq(&first, &cached));
+        }
+    });
+    assert_eq!(
+        stats.allocations, 0,
+        "cache hits must borrow text and family names"
+    );
+    assert_eq!(stats.retained_bytes, 0);
 }
 
 #[cfg(windows)]

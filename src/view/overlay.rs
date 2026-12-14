@@ -1091,6 +1091,46 @@ impl<Msg> ViewNode<Msg> {
     }
 
     #[cfg(feature = "list")]
+    pub(crate) fn list_row_scroll_deltas(&self, widget: WidgetId) -> Vec<(WidgetId, Dp)> {
+        // Walk from the requested option back towards its ancestors. Inspect
+        // retained row geometry even when the current hit plan clips it out.
+        fn visit<M>(
+            node: &ViewNode<M>,
+            widget: WidgetId,
+            deltas: &mut Vec<(WidgetId, Dp)>,
+        ) -> Option<Rect> {
+            if node.id == Some(widget) {
+                return node.bounds.filter(|_| node.metadata().list_item_content);
+            }
+            let row = node
+                .children
+                .iter()
+                .find_map(|child| visit(child, widget, deltas))?;
+            if let Some(owner) = node.id.filter(|_| scrollbar_layout(node).is_some()) {
+                let viewport = scroll_viewport_bounds(node)?;
+                let from_top = row.y.saturating_sub(viewport.y);
+                let past_bottom = row
+                    .y
+                    .saturating_add(row.height)
+                    .saturating_sub(viewport.y.saturating_add(viewport.height));
+                let delta = if from_top < 0 {
+                    from_top
+                } else {
+                    past_bottom.max(0).min(from_top)
+                };
+                deltas.push((
+                    owner,
+                    Dp::new(delta as f32 / node.layout_dpi.scale_factor()),
+                ));
+            }
+            Some(row)
+        }
+        let mut deltas = Vec::new();
+        visit(self, widget, &mut deltas);
+        deltas
+    }
+
+    #[cfg(feature = "list")]
     pub fn widget_list_relative_widget(
         &self,
         widget: WidgetId,
@@ -1183,6 +1223,10 @@ impl<Msg> ViewNode<Msg> {
     #[cfg(feature = "accessibility")]
     fn implicit_accessibility_spec(&self) -> Option<crate::ZsAccessibilitySpec> {
         match &self.kind {
+            #[cfg(feature = "list")]
+            ViewNodeKind::List { .. } => Some(crate::ZsAccessibilitySpec::new(
+                crate::ZsAccessibilityRole::List,
+            )),
             #[cfg(feature = "label")]
             ViewNodeKind::Text { text, style } => {
                 let role = if matches!(
@@ -1305,7 +1349,7 @@ impl<Msg> ViewNode<Msg> {
         }
     }
 
-    #[cfg(all(feature = "accessibility", feature = "virtual-list"))]
+    #[cfg(all(feature = "accessibility", feature = "list"))]
     fn accessibility_text_summary(&self) -> Option<String> {
         fn collect<Msg>(node: &ViewNode<Msg>, parts: &mut Vec<String>) {
             if parts.iter().map(String::len).sum::<usize>() >= 1024 {
@@ -1506,6 +1550,14 @@ impl<Msg> ViewNode<Msg> {
         #[cfg(not(feature = "scroll"))]
         let child_clip = clip;
 
+        #[cfg(feature = "button")]
+        if self.has_button_content() {
+            return;
+        }
+        #[cfg(feature = "list")]
+        if self.metadata().list_item_content {
+            return;
+        }
         #[cfg(feature = "virtual-list")]
         let list_parent = matches!(self.kind, ViewNodeKind::VirtualList { .. })
             .then_some(semantic_parent)
@@ -1553,7 +1605,17 @@ impl<Msg> ViewNode<Msg> {
                     continue;
                 }
             }
+            #[cfg(feature = "list")]
+            let row_start = nodes.len();
             child.collect_accessibility_nodes(nodes, semantic_parent, child_clip);
+            #[cfg(feature = "list")]
+            if let ViewNodeKind::List { selected_index, .. } = &self.kind {
+                if let Some(item) = nodes.get_mut(row_start).filter(|n| {
+                    Some(n.widget) == child.id && n.role == crate::ZsAccessibilityRole::ListItem
+                }) {
+                    item.selected = Some(*selected_index == Some(child_position));
+                }
+            }
         }
     }
 
@@ -2269,6 +2331,14 @@ impl<Msg> ViewNode<Msg> {
         #[cfg(not(feature = "scroll"))]
         let child_clip = clip;
 
+        #[cfg(feature = "button")]
+        if self.has_button_content() {
+            return;
+        }
+        #[cfg(feature = "list")]
+        if self.metadata().list_item_content {
+            return;
+        }
         for child in &self.children {
             child.collect_hit_targets(hit_targets, child_clip);
         }

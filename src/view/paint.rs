@@ -44,7 +44,7 @@ impl ViewPaintCx {
                 style_bounds,
                 self.dpi,
             );
-            #[cfg(feature = "custom-icons")]
+            #[cfg(feature = "static-icons")]
             if let (Some(crate::IconSource::Vector(asset)), NativeDrawCommand::Icon(icon)) =
                 (&record.icon_source, &command)
             {
@@ -73,7 +73,7 @@ impl ViewPaintCx {
                 NativeDrawCommand::Text(_)
                 | NativeDrawCommand::Icon(_)
                 | NativeDrawCommand::Image(_) => true,
-                #[cfg(feature = "custom-icons")]
+                #[cfg(feature = "static-icons")]
                 NativeDrawCommand::VectorIcon(_) => true,
                 _ => false,
             };
@@ -2987,6 +2987,22 @@ impl<Msg: Clone> View<Msg> for ViewNode<Msg> {
                 }
             }
             #[cfg(feature = "button")]
+            ViewNodeKind::Button { .. }
+                if self.metadata().button_face == ButtonFace::UnstyledContent =>
+            {
+                // A transparent state surface lets themes, hover and focus use
+                // the regular button path without inserting a platform bezel.
+                cx.draw(NativeDrawCommand::RoundRect {
+                    rect: bounds,
+                    fill: NativeDrawFill::RoleWithAlpha {
+                        role: ColorRole::Control,
+                        alpha: 0,
+                    },
+                    stroke: None,
+                    radius: 0,
+                });
+            }
+            #[cfg(feature = "button")]
             ViewNodeKind::Button {
                 label,
                 presentation,
@@ -3322,10 +3338,12 @@ impl<Msg: Clone> View<Msg> for ViewNode<Msg> {
                 if placeholder_visible {
                     text_style.color = ColorRole::SecondaryText;
                 }
+                // Editable values use the viewport and caret scroll offset.
+                // An ellipsis would replace real characters inside a selection.
+                text_style.ellipsis = placeholder_visible && !*multiline;
                 if *multiline {
                     text_style.vertical_align = crate::VerticalAlign::Start;
                     text_style.wrap = *wrap;
-                    text_style.ellipsis = false;
                 }
                 let text_bounds =
                     text_input_content_bounds(bounds, self.resolved_padding(), cx.dpi);
@@ -3444,12 +3462,13 @@ impl<Msg: Clone> View<Msg> for ViewNode<Msg> {
                         .with_color(ColorRole::AccentText),
                     ));
                 }
+                let label_gap = Dp::new(8.0).to_px(cx.dpi).round_i32();
                 cx.draw(NativeDrawCommand::Text(NativeDrawTextCommand::new(
                     label,
                     Rect {
-                        x: bounds.x + check_bounds.width + 8,
+                        x: bounds.x + check_bounds.width + label_gap,
                         y: bounds.y,
-                        width: (bounds.width - check_bounds.width - 8).max(0),
+                        width: (bounds.width - check_bounds.width - label_gap).max(0),
                         height: bounds.height,
                     },
                     SemanticTextStyle::body(),
@@ -3934,8 +3953,35 @@ impl<Msg: Clone> View<Msg> for ViewNode<Msg> {
                 rect: inset_bounds(bounds, self.resolved_padding(), cx.dpi),
             });
         }
+        #[cfg(feature = "button")]
+        if self.has_button_content() {
+            cx.draw(NativeDrawCommand::PushClip { rect: bounds });
+        }
         for child in &self.children {
             child.paint(cx);
+        }
+        // Draw the selection outline above opaque row content, inside the
+        // list's active scroll clip. Keep the hit rectangle unchanged.
+        #[cfg(feature = "list")]
+        if let (
+            ViewNodeKind::List {
+                selected_index: Some(index),
+                ..
+            },
+            Some(color),
+        ) = (&self.kind, self.metadata().selection_border)
+        {
+            if let Some(rect) = self.children.get(*index).and_then(ViewNode::bounds) {
+                cx.draw(NativeDrawCommand::StrokeRect {
+                    rect,
+                    stroke: NativeDrawFill::Role(color_role_for_token(color)),
+                    width: Dp::new(1.0).to_px(cx.dpi).round_i32().max(1),
+                });
+            }
+        }
+        #[cfg(feature = "button")]
+        if self.has_button_content() {
+            cx.draw(NativeDrawCommand::PopClip);
         }
         #[cfg(feature = "scroll")]
         if self.style.overflow_y == ViewOverflow::Auto {

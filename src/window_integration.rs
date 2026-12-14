@@ -57,7 +57,7 @@ impl IntegratedTitleBar {
     /// Whether this build's native host can supply integrated system captions.
     /// Applications may retain the ordinary native title bar on other hosts.
     pub const fn is_supported() -> bool {
-        cfg!(all(windows, feature = "windows-win32"))
+        cfg!(all(windows, feature = "windows-host"))
     }
 
     /// Creates a title bar with a finite height between 24 and 256 DP.

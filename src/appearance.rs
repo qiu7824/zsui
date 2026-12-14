@@ -321,7 +321,9 @@ impl AppTheme {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PaintAppearance {
-    #[cfg(feature = "custom-icons")]
+    #[cfg(feature = "button")]
+    pub press_transform: Option<(u16, std::ops::Range<usize>)>,
+    #[cfg(feature = "static-icons")]
     pub icon_source: Option<crate::IconSource>,
     pub widget: Option<crate::WidgetId>,
     pub bounds: crate::Rect,
@@ -336,7 +338,7 @@ impl PaintAppearance {
         if self.fixed_icon_slots {
             match command {
                 crate::NativeDrawCommand::Icon(icon) => return icon.bounds,
-                #[cfg(feature = "custom-icons")]
+                #[cfg(feature = "static-icons")]
                 crate::NativeDrawCommand::VectorIcon(icon) => return icon.bounds,
                 _ => {}
             }
@@ -403,6 +405,16 @@ pub(crate) fn style_command(
     dpi: crate::Dpi,
 ) {
     use crate::NativeDrawCommand::*;
+    // An explicit transparent outline is painted after child content.
+    // Reapplying the owner's normal or hover fill here would cover the text.
+    let outline_only = matches!(
+        command,
+        RoundRect { fill, stroke: Some(_), .. } | StyledRoundRect { fill, .. }
+            if matches!(fill,
+                crate::NativeDrawFill::RoleWithAlpha { role: ColorRole::Surface, alpha: 0 }
+                | crate::NativeDrawFill::RoleOverride { role: ColorRole::Surface, alpha: 0, .. }
+            )
+    );
     let outer = |rect: crate::Rect| {
         rect.width >= bounds.width.saturating_sub(8)
             && rect.height >= bounds.height.saturating_sub(8)
@@ -461,7 +473,7 @@ pub(crate) fn style_command(
         } => {
             let surface = outer(*rect);
             if surface {
-                if let Some(role) = style.background_role {
+                if let Some(role) = style.background_role.filter(|_| !outline_only) {
                     *fill = crate::NativeDrawFill::Role(role);
                 }
                 if let Some(role) = style.border_role {
@@ -471,7 +483,9 @@ pub(crate) fn style_command(
             themed_fill(
                 fill,
                 appearance,
-                surface.then_some(style.background).flatten(),
+                (surface && !outline_only)
+                    .then_some(style.background)
+                    .flatten(),
             );
             if let Some(stroke) = stroke {
                 themed_fill(
@@ -518,10 +532,10 @@ pub(crate) fn style_command(
             width,
             radius,
         } => {
-            if let Some(role) = style.background_role {
+            if let Some(role) = style.background_role.filter(|_| !outline_only) {
                 *fill = crate::NativeDrawFill::Role(role);
             }
-            themed_fill(fill, appearance, style.background);
+            themed_fill(fill, appearance, style.background.filter(|_| !outline_only));
             themed_fill(stroke, appearance, style.border);
             if let Some(value) = style.border_width {
                 *width = Dp::new(value.dip())
@@ -577,7 +591,7 @@ pub(crate) fn style_command(
                 };
             }
         }
-        #[cfg(feature = "custom-icons")]
+        #[cfg(feature = "static-icons")]
         VectorIcon(icon) => {
             if let Some(color) = style.foreground.or_else(|| {
                 icon.custom_color
@@ -645,6 +659,13 @@ impl crate::NativeDrawPlan {
     #[allow(dead_code)] // Used when pointer-capable controls are enabled.
     pub(crate) fn custom_pointer_style(&self, widget: crate::WidgetId) -> bool {
         self.appearance.iter().any(|record| {
+            #[cfg(feature = "button")]
+            if record.widget == Some(widget)
+                && record.state.pressed
+                && record.press_transform.is_some()
+            {
+                return true;
+            }
             record.widget == Some(widget)
                 && (record.style.states.hover != ControlStyle::default()
                     || record.style.states.pressed != ControlStyle::default())
@@ -685,5 +706,105 @@ impl crate::NativeDrawPlan {
                 }
             }
         }
+        #[cfg(feature = "button")]
+        {
+            let typography = self.typography_scale();
+            for record in &self.appearance {
+                if record.state.pressed && !record.state.disabled {
+                    if let Some((scale, range)) = &record.press_transform {
+                        for command in &mut self.commands[range.clone()] {
+                            scale_button_command(
+                                command,
+                                record.bounds,
+                                f32::from(*scale) / 1000.0,
+                                typography,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Transform only the button's own display-list span. Hit and focus bounds
+/// remain in layout coordinates. Shared edges are rounded identically.
+#[cfg(feature = "button")]
+fn scale_button_command(
+    command: &mut crate::NativeDrawCommand,
+    owner: crate::Rect,
+    scale: f32,
+    typography: f32,
+) {
+    use crate::NativeDrawCommand::*;
+    let edge = |value: i32, start: i32, length: i32| {
+        let center = f64::from(start) + f64::from(length) * 0.5;
+        (center + (f64::from(value) - center) * f64::from(scale)).round() as i32
+    };
+    let rect = |r: &mut crate::Rect| {
+        let right = edge(r.x.saturating_add(r.width), owner.x, owner.width);
+        let bottom = edge(r.y.saturating_add(r.height), owner.y, owner.height);
+        r.x = edge(r.x, owner.x, owner.width);
+        r.y = edge(r.y, owner.y, owner.height);
+        r.width = right.saturating_sub(r.x);
+        r.height = bottom.saturating_sub(r.y);
+    };
+    let length = |n: i32| (n as f32 * scale).round() as i32;
+    match command {
+        FillRect { rect: r, .. } | PushClip { rect: r } => rect(r),
+        RoundRect {
+            rect: r, radius, ..
+        }
+        | RoundFill {
+            rect: r, radius, ..
+        } => {
+            rect(r);
+            *radius = length(*radius);
+        }
+        StyledRoundRect {
+            rect: r,
+            radius,
+            width,
+            ..
+        } => {
+            rect(r);
+            *width = length(*width).max(1);
+            *radius = length(*radius);
+        }
+        StrokeRect { rect: r, width, .. } | StrokeArc { rect: r, width, .. } => {
+            rect(r);
+            *width = length(*width).max(1);
+        }
+        FillTriangle { points, .. } => {
+            for point in points {
+                point.x = edge(point.x, owner.x, owner.width);
+                point.y = edge(point.y, owner.y, owner.height);
+            }
+        }
+        Text(text) => {
+            rect(&mut text.bounds);
+            let metrics = text
+                .style
+                .role
+                .metrics_for(crate::ZsTypographyPlatformStyle::current());
+            let scaled = |size: ZsFontSize| ZsFontSize::from_dip(size.dip() * scale);
+            text.size = Some(
+                text.size
+                    .map(scaled)
+                    .unwrap_or_else(|| ZsFontSize::from_dip(metrics.size * typography * scale)),
+            );
+            if let Some(font) = &mut text.font {
+                let font = Arc::make_mut(font);
+                font.size = font.size.map(scaled);
+                font.line_height = font.line_height.map(scaled);
+            }
+        }
+        Icon(icon) => rect(&mut icon.bounds),
+        #[cfg(feature = "static-icons")]
+        VectorIcon(icon) => rect(&mut icon.bounds),
+        // The validated decorative slot cannot contain an editor or image.
+        #[cfg(feature = "password-box")]
+        SecureText(_) => {}
+        Image(_) | PopClip => {}
     }
 }

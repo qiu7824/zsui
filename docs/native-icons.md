@@ -24,7 +24,7 @@ No Microsoft or Apple icon font is distributed with ZSUI. Windows checks both th
 assuming that a font family contains every semantic symbol. The
 live Windows renderer uses Segoe Fluent Icons first and Segoe MDL2 Assets when
 the Fluent family or glyph is unavailable; complete symbolic vectors cover
-missing native glyphs without a replacement-character box. The default Win32 Rust text compositor
+missing native glyphs without a replacement-character box. The optional Win32 Rust text compositor
 rasterizes semantic icon glyphs with grayscale coverage, independently from
 subpixel UI text, so 16–20 epx icons do not inherit colored ClearType fringes.
 
@@ -36,6 +36,69 @@ which adds freedesktop lookup and GdkPixbuf decoding. `linux-gtk` retains GTK
 theme lookup for the compatibility backend. The `fluent-icons` feature can
 enable the SVG catalog explicitly on any target. This gating keeps SVG loaders
 and their dynamic libraries out of an ordinary lightweight Linux process.
+
+## Precompiled application icons
+
+The same `IconAsset` and `icon_source` APIs support three dependency profiles.
+
+| Feature | Input | Runtime dependencies added for drawing the icon |
+| --- | --- | --- |
+| `static-icons` | A square 8-bit coverage mask or multiple precompiled sizes | None beyond the semantic icon feature |
+| `path-icons` | Static masks and typed `IconPathSegment` paths | tiny-skia |
+| `custom-icons` | Both of the above and runtime SVG | tiny-skia, resvg, usvg and XML support |
+
+For fixed, single-color artwork, compile the actual SVG once during asset
+preparation. From the repository root, this example creates a new file in an
+existing output directory. The tool refuses to overwrite an existing file.
+
+```powershell
+cargo run --locked --no-default-features --features custom-icons --bin zsui-iconc -- assets/fluent-system-icons/regular/save.svg save.zim "MIT / Microsoft Fluent System Icons" 24,30,36,42,48
+```
+
+Enable `static-icons` in the application. The following snippet assumes the
+result is beside the Rust source. Retain the license and attribution with the
+application's assets. The pack stores only alpha coverage.
+
+```rust
+let save = zsui::IconAsset::from_mask_pack(
+    zsui::IconAssetId(7),
+    include_bytes!("save.zim").as_slice(),
+    "MIT / Microsoft Fluent System Icons",
+)?;
+let control = zsui::button::<()>("Save").icon_source(save).on_click(());
+```
+
+For a Cargo build script, use `custom-icons` on the build dependency and
+`static-icons` on the application dependency with Cargo resolver 2 or later.
+Disable default features on the build dependency. Keep the same source and
+version of ZSUI for both dependencies. A minimal `build.rs` can use this code.
+
+```rust
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    println!("cargo:rerun-if-changed=assets/save.svg");
+    let icon = zsui::IconAsset::from_svg_file(
+        zsui::IconAssetId(7), "assets/save.svg", "MIT / Microsoft Fluent System Icons",
+    )?;
+    let output = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    std::fs::write(output.join("save.zim"), icon.to_mask_pack(&[24, 30, 36, 42, 48])?)?;
+    Ok(())
+}
+```
+
+Pass `include_bytes!(concat!(env!("OUT_DIR"), "/save.zim")).as_slice()`
+to `from_mask_pack` at runtime. Keep runtime SVG out of other normal
+dependencies when building a parser-free binary.
+
+For a 24 DP icon the listed sizes cover 100%, 125%, 150%, 175% and 200%.
+Exact layers are used without resampling. Other sizes use bilinear coverage
+from the next larger available layer, falling back to the largest. The
+renderer applies the requested tint and opacity and respects high contrast.
+For multicolor artwork or files supplied at runtime, keep `custom-icons`.
+Use `from_alpha_mask` for one square layer. Packs accept 1–16 distinct sizes
+from 1 to 512 pixels and at most 1 MiB in total. Each asset limits decoded
+variants to 16 entries and 1 MiB. `clear_raster_cache()` drops those variants.
+
+## Semantic catalog
 
 ```toml
 [dependencies]

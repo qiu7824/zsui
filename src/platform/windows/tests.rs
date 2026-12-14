@@ -3,6 +3,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn smoke_input_rejects_missing_widgets_without_clicking_the_origin() {
+        use crate::NativeViewSmokeInput as Input;
+        let widget = crate::WidgetId::new(4812);
+        for action in [Input::ClickWidget(widget), Input::DragWidget(widget)] {
+            let error = resolve_windows_win32_view_smoke_input(null_mut(), &action).unwrap_err();
+            assert!(error.to_string().contains("4812"));
+        }
+        let explicit = Input::Click(crate::Point { x: 0, y: 0 });
+        assert_eq!(
+            resolve_windows_win32_view_smoke_input(null_mut(), &explicit).unwrap(),
+            explicit
+        );
+    }
+
+    #[test]
     fn custom_native_dialog_labels_keep_windows_action_order_and_ids() {
         let labels = DialogButtonLabels::new("确定", "取消", "是", "否");
         let ordered =
@@ -1706,6 +1721,43 @@ mod tests {
 
     #[test]
     #[cfg(feature = "canvas")]
+    fn frame_rebuild_does_not_count_a_suspended_gesture_on_the_next_move() {
+        let runtime = crate::native_window("Canvas hide and restore")
+            .size(240, 120)
+            .release_view_when_hidden()
+            .stateful_view(
+                (),
+                |_| {
+                    crate::canvas(crate::ZsCanvasScene::new())
+                        .height(crate::Dp::new(48.0))
+                        .on_canvas_pointer(|_| ())
+                },
+                |_, (), _| {},
+            )
+            .native_view_input_runtime();
+        let mut route = WindowsWin32ViewInputRoute::from_shared_runtime(runtime);
+        let start = crate::Point { x: 12, y: 12 };
+        let end = crate::Point { x: 68, y: 20 };
+        assert!(
+            route
+                .dispatch_pointer_down(start, false)
+                .canvas_pointer_drag_active
+        );
+        let moved = route.dispatch_pointer_move(end);
+        assert!(moved.canvas_pointer_drag_active && moved.canvas_pointer_event_count == 1);
+        let command = route.dispatch_app_command(Command::custom("update"));
+        assert!(command.canvas_pointer_drag_active);
+        assert_eq!(command.canvas_pointer_drag_count, 0);
+        assert!(route.suspend_view_when_hidden());
+        assert!(route.resume_view_when_visible());
+        let resumed = route.dispatch_pointer_move(start);
+        assert!(!resumed.canvas_pointer_drag_active);
+        assert_eq!(resumed.canvas_pointer_drag_count, 0);
+        assert_eq!(resumed.message_count, 0);
+    }
+
+    #[test]
+    #[cfg(feature = "canvas")]
     fn window_view_input_route_counts_only_moved_canvas_captures_as_drags() {
         #[derive(Clone)]
         enum Msg {
@@ -1993,6 +2045,212 @@ mod tests {
         );
     }
 
+    // The clipboard belongs to a window station. Never run this probe on
+    // the interactive station, even when the test is invoked manually.
+    #[cfg(all(feature = "textbox", feature = "native-smoke"))]
+    #[test]
+    #[ignore = "requires permission to create a private Windows window station"]
+    fn editor_shortcuts_round_trip_on_an_isolated_clipboard() {
+        use std::os::windows::process::CommandExt;
+        use windows_sys::Win32::System::StationsAndDesktops::*;
+
+        const CHILD: &str = "ZSUI_TEXT_CLIPBOARD_PROBE_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "windows_win32_host::tests::editor_shortcuts_round_trip_on_an_isolated_clipboard", "--ignored", "--nocapture"])
+                .env(CHILD, "1")
+                .creation_flags(0x08000000)
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success()
+                    && String::from_utf8_lossy(&result.stdout).contains("1 passed"),
+                "clipboard child failed: {} {}",
+                String::from_utf8_lossy(&result.stdout),
+                String::from_utf8_lossy(&result.stderr)
+            );
+            return;
+        }
+
+        // A dedicated child must switch stations before creating any UI.
+        let (original, original_desktop, station, desktop) = unsafe {
+            let original = GetProcessWindowStation();
+            let original_desktop =
+                GetThreadDesktop(windows_sys::Win32::System::Threading::GetCurrentThreadId());
+            let name = wide_null(&format!("ZSUIEditClipboard{}", std::process::id()));
+            let station = CreateWindowStationW(name.as_ptr(), 0, 0x10000000, null());
+            assert!(
+                !station.is_null(),
+                "CreateWindowStationW {}",
+                GetLastError()
+            );
+            assert_ne!(original, station);
+            assert_ne!(SetProcessWindowStation(station), 0);
+            let desktop = CreateDesktopW(
+                wide_null("EditProbe").as_ptr(),
+                null(),
+                null(),
+                0,
+                DESKTOP_CREATEWINDOW
+                    | DESKTOP_CREATEMENU
+                    | DESKTOP_READOBJECTS
+                    | DESKTOP_WRITEOBJECTS,
+                null(),
+            );
+            assert!(!desktop.is_null(), "CreateDesktopW {}", GetLastError());
+            assert_ne!(SetThreadDesktop(desktop), 0);
+            assert_eq!(GetProcessWindowStation(), station);
+            (original, original_desktop, station, desktop)
+        };
+        {
+            let id = crate::WidgetId::new(71);
+            let text = "复制与粘贴 A🙂";
+            let builder = crate::native_window("Text clipboard")
+                .size(320, 100)
+                .stateful_view(
+                    text.to_owned(),
+                    move |value| {
+                        crate::textbox(value)
+                            .id(id)
+                            .on_change(std::convert::identity)
+                    },
+                    |value, next: String, _| *value = next,
+                );
+            let mut route = WindowsWin32ViewInputRoute::from_shared_runtime(
+                builder.native_view_input_runtime(),
+            );
+            route.dispatch_click(crate::Point { x: 12, y: 14 });
+            let shortcut = |route: &mut WindowsWin32ViewInputRoute, key: char| {
+                let result = route
+                    .dispatch_key_down_with_all_modifiers(key as u32, false, true, false, false);
+                assert!(
+                    result.handled && result.text_edit_command_errors.is_empty(),
+                    "{key}: {:?}",
+                    result.text_edit_command_errors
+                );
+                result
+            };
+            shortcut(&mut route, 'A');
+            assert_eq!(shortcut(&mut route, 'C').text_clipboard_write_count, 1);
+            route.dispatch_text_input("replace");
+            assert_eq!(route.widget_text_value(id).as_deref(), Some("replace"));
+            shortcut(&mut route, 'A');
+            assert_eq!(shortcut(&mut route, 'V').text_clipboard_read_count, 1);
+            assert_eq!(route.widget_text_value(id).as_deref(), Some(text));
+            shortcut(&mut route, 'A');
+            assert_eq!(shortcut(&mut route, 'X').text_clipboard_write_count, 1);
+            assert_eq!(route.widget_text_value(id).as_deref(), Some(""));
+            shortcut(&mut route, 'V');
+            assert_eq!(route.widget_text_value(id).as_deref(), Some(text));
+            shortcut(&mut route, 'Z');
+            assert_eq!(route.widget_text_value(id).as_deref(), Some(""));
+
+            use crate::ClipboardService;
+            let mut clipboard = crate::desktop_runtime::editor_clipboard();
+            let mixed = "甲\r\n乙\n🙂";
+            for multiline in [false, true] {
+                let builder = crate::native_window("Paste policy")
+                    .size(320, 100)
+                    .stateful_view(
+                        String::from("原文"),
+                        move |value| {
+                            let field = if multiline {
+                                crate::text_editor(value)
+                            } else {
+                                crate::textbox(value)
+                            };
+                            field.id(id).on_change(std::convert::identity)
+                        },
+                        |value, next: String, _| *value = next,
+                    );
+                let mut editor = WindowsWin32ViewInputRoute::from_shared_runtime(
+                    builder.native_view_input_runtime(),
+                );
+                editor.dispatch_click(crate::Point { x: 12, y: 14 });
+                shortcut(&mut editor, 'A');
+                clipboard
+                    .write_clipboard(&crate::ClipboardData::text(mixed))
+                    .unwrap();
+                let paste = shortcut(&mut editor, 'V');
+                assert_eq!(paste.message_count, 1);
+                let expected = if multiline {
+                    "甲\n乙\n🙂"
+                } else {
+                    "甲乙🙂"
+                };
+                assert_eq!(editor.widget_text_value(id).as_deref(), Some(expected));
+                let undo = shortcut(&mut editor, 'Z');
+                assert_eq!(undo.text_undo_count, 1);
+                assert_eq!(undo.text_selection, Some((0, 2)));
+                assert_eq!(editor.widget_text_value(id).as_deref(), Some("原文"));
+                assert_eq!(
+                    editor
+                        .dispatch_ime_preedit("输入", Some((2, 2)))
+                        .message_count,
+                    0
+                );
+                assert_eq!(editor.dispatch_ime_commit("输入").message_count, 1);
+                assert_eq!(editor.widget_text_value(id).as_deref(), Some("输入"));
+                shortcut(&mut editor, 'Z');
+                assert_eq!(editor.widget_text_value(id).as_deref(), Some("原文"));
+                unsafe {
+                    use windows_sys::Win32::System::DataExchange::{
+                        CloseClipboard, EmptyClipboard, OpenClipboard,
+                    };
+                    assert_ne!(OpenClipboard(null_mut()), 0);
+                    let emptied = EmptyClipboard();
+                    assert_ne!(CloseClipboard(), 0);
+                    assert_ne!(emptied, 0);
+                }
+                let empty = shortcut(&mut editor, 'V');
+                assert_eq!(empty.message_count, 0);
+                assert_eq!(empty.text_selection, Some((0, 2)));
+                assert_eq!(editor.widget_text_value(id).as_deref(), Some("原文"));
+            }
+
+            #[cfg(feature = "password-box")]
+            {
+                let builder = crate::native_window("Password policy")
+                    .size(320, 100)
+                    .stateful_view(
+                        crate::ZsPassword::from("example"),
+                        move |value| {
+                            crate::password_box(value.clone())
+                                .id(id)
+                                .on_password_change(std::convert::identity)
+                        },
+                        |value, next: crate::ZsPassword, _| *value = next,
+                    );
+                let mut password = WindowsWin32ViewInputRoute::from_shared_runtime(
+                    builder.native_view_input_runtime(),
+                );
+                let sentinel = crate::ClipboardData::text("new文🙂");
+                clipboard.write_clipboard(&sentinel).unwrap();
+                password.dispatch_click(crate::Point { x: 12, y: 14 });
+                shortcut(&mut password, 'A');
+                for key in ['C', 'X'] {
+                    let result = shortcut(&mut password, key);
+                    assert_eq!(result.text_clipboard_write_count, 0);
+                    assert_eq!(result.message_count, 0);
+                    assert_eq!(
+                        clipboard.read_clipboard().unwrap().as_ref(),
+                        Some(&sentinel)
+                    );
+                    assert!(password.widget_password_value(id).unwrap().as_str() == "example");
+                }
+                assert_eq!(shortcut(&mut password, 'V').message_count, 1);
+                assert_eq!(shortcut(&mut password, 'Z').text_undo_count, 0);
+                assert!(password.widget_password_value(id).unwrap().as_str() == "new文🙂");
+            }
+        }
+        unsafe {
+            assert_ne!(SetThreadDesktop(original_desktop), 0);
+            assert_ne!(SetProcessWindowStation(original), 0);
+            assert_ne!(CloseDesktop(desktop), 0);
+            assert_ne!(CloseWindowStation(station), 0);
+        }
+    }
+
     #[test]
     #[cfg(feature = "textbox")]
     fn window_live_view_routes_typed_undo_command_to_focused_editor() {
@@ -2159,6 +2417,8 @@ mod tests {
             crate::textbox("A中文Z").id(widget),
         );
 
+        let clicked = route.dispatch_click(crate::Point { x: 16, y: 12 });
+        assert_eq!(clicked.text_drag_count, 0);
         let pressed = route.dispatch_pointer_down(crate::Point { x: 16, y: 12 }, false);
         let shaped = crate::windows_gdi_renderer::shape_windows_gdi_text_line("A中文Z")
             .expect("Windows text geometry should use the same shaped line as drawing");

@@ -1,0 +1,108 @@
+{
+  "schema_version": 1,
+  "root": {
+    "id": "page", "component": "stack",
+    "layout": {"padding": 16, "gap": 8, "align": "stretch"},
+    "children": [
+      {
+        "id": "heading", "component": "stack",
+        "layout": {"direction": "horizontal", "align": "center", "gap": 12},
+        "children": [
+          {"id": "entries-title", "component": "text", "properties": {"text": "条目", "text_role": "subtitle"}, "layout": {"flex": 1}},
+          {"id": "reverse", "component": "button", "properties": {"label": "反转顺序"}, "action_bindings": {"click": "reverse"}}
+        ]
+      },
+      {
+        "id": "viewport", "component": "scroll",
+        "layout": {"flex": 1},
+        "property_bindings": {"offset_y": "offset"},
+        "action_bindings": {"scroll": "scroll"},
+        "children": [
+          {
+            "id": "entries", "component": "list",
+            "layout": {"gap": 6},
+            "property_bindings": {"selected": "selected"},
+            "action_bindings": {"select": "choose"},
+            "accessibility": {"label": "条目"},
+            "theme_tokens": {"selection_border": "accent"},
+            "children": [
+              {
+                "id": "minutes", "component": "stack",
+                "layout": {"direction": "horizontal", "gap": 10, "padding": 5, "align": "center"},
+                "theme_tokens": {"background": "surface.raised"},
+                "accessibility": {"role": "list_item"},
+                "children": [
+                  {"id": "minutes-icon", "component": "icon", "properties": {"icon": "File"}},
+                  {
+                    "id": "minutes-copy", "component": "stack",
+                    "layout": {"gap": 2},
+                    "children": [
+                      {"id": "minutes-title", "component": "text", "properties": {"text": "会议纪要"}},
+                      {
+                        "id": "minutes-detail", "component": "text",
+                        "properties": {"text": "讨论与决定", "text_role": "caption"},
+                        "theme_tokens": {"foreground": "text.secondary"}
+                      }
+                    ]
+                  }
+                ]
+              },
+              {
+                "id": "plan", "component": "stack",
+                "layout": {"direction": "horizontal", "gap": 10, "padding": 5, "align": "center"},
+                "theme_tokens": {"background": "surface.raised"},
+                "accessibility": {"role": "list_item"},
+                "children": [
+                  {"id": "plan-icon", "component": "icon", "properties": {"icon": "Calendar"}},
+                  {
+                    "id": "plan-copy", "component": "stack",
+                    "layout": {"gap": 2},
+                    "children": [
+                      {"id": "plan-title", "component": "text", "properties": {"text": "项目计划"}},
+                      {
+                        "id": "plan-detail", "component": "text",
+                        "properties": {"text": "任务与日期", "text_role": "caption"},
+                        "theme_tokens": {"foreground": "text.secondary"}
+                      }
+                    ]
+                  }
+                ]
+              },
+              {
+                "id": "review", "component": "stack",
+                "layout": {"direction": "horizontal", "gap": 10, "padding": 5, "align": "center"},
+                "theme_tokens": {"background": "surface.raised"},
+                "accessibility": {"role": "list_item"},
+                "children": [
+                  {"id": "review-icon", "component": "icon", "properties": {"icon": "Check"}},
+                  {
+                    "id": "review-copy", "component": "stack",
+                    "layout": {"gap": 2},
+                    "children": [
+                      {"id": "review-title", "component": "text", "properties": {"text": "验收清单"}},
+                      {
+                        "id": "review-detail", "component": "text",
+                        "properties": {"text": "检查与交付", "text_role": "caption"},
+                        "theme_tokens": {"foreground": "text.secondary"}
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      {"id": "note-label", "component": "text", "properties": {"text": "备注"}},
+      {
+        "id": "note", "component": "textbox",
+        "properties": {"placeholder": "填写所选条目的备注", "corner_radius": 8},
+        "layout": {"padding": 10, "min_height": 40},
+        "theme_tokens": {"background": "surface.raised", "border": "text.secondary", "focus_border": "accent"},
+        "accessibility": {"label": "备注"},
+        "property_bindings": {"value": "note"},
+        "action_bindings": {"change": "edit"}
+      }
+    ]
+  }
+}

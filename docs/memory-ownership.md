@@ -15,11 +15,19 @@ band of a top-down DIB owned by the UI thread (128 Ki pixels, at least 32
 rows) is composed there and presented with one `BitBlt`. A taller update is
 painted into a top-down `BeginBufferedPaint` DIB the size of the update and
 presented by `EndBufferedPaint`. An update is never split across several
-presentations. In both cases Rust text composites directly into the
+presentations. DirectWrite uses one layout per text run and a reusable
+scratch target capped at 512 × 64 BGRA pixels (128 KiB). It copies only the
+visible region through that target and presents the complete buffered
+update once. The optional Rust renderer can composite directly into the
 off-screen pixels: a private `WindowsBufferedTextSurface<'paint>` borrows the
 band or paint owner exclusively. The Rust pixel slice exists only during
 composition, after `GdiFlush`; native drawing resumes after the slice is
 released. Background erase remains suppressed.
+
+The editor's line-shaping cache holds up to 256 lines and 1 MiB of source,
+cluster and caret data. Oversized lines can be shaped without being retained.
+See [the decoded image cache](image-preview.md#decoded-image-cache) for
+application-owned image limits.
 
 Buffered painting is initialized per UI thread. The native application run and
 each active paint retain a thread-bound lease; the final lease pairs

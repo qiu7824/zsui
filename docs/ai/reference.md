@@ -155,8 +155,9 @@ as real device proof, and the trace-template command gives mobile bridge code a
 machine-readable shape to write. These are still contracts and verifiers, not
 native FFI implementations or device proof.
 The Cargo feature boundary is now explicit in `Cargo.toml` and
-`src/feature_manifest.rs`: defaults are `window`, `button` and `label`;
-`clipboard`, `image`, `desktop-winit`, `windows-gdi`, `macos-appkit`,
+`src/feature_manifest.rs`. Defaults are `window`, `button`, `label` and
+`clipboard`. Editor shortcuts include plain-text clipboard support even with
+defaults disabled. `clipboard`, `image`, `desktop-winit`, `windows-gdi`, `macos-appkit`,
 `linux-gtk` and the internal `text-input-core` are optional-dependency
 features. Unicode segmentation is enabled only by text-capable controls, while
 non-text `widgets-input` slices remain pruned; advanced widgets stay opt-in.

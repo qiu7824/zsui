@@ -1,0 +1,4 @@
+{
+  "properties": { "selected": "string", "note": "string", "offset": "number" },
+  "actions": { "choose": "string", "edit": "string", "scroll": "number", "reverse": "null" }
+}

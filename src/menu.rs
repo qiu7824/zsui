@@ -236,7 +236,7 @@ mod accelerator_parsing_tests {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MenuSpec {
-    #[cfg(feature = "custom-icons")]
+    #[cfg(feature = "static-icons")]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub command_icons: Vec<(Command, crate::IconSource)>,
     pub id: Option<String>,
@@ -246,14 +246,14 @@ pub struct MenuSpec {
 
 impl MenuSpec {
     /// Associates a semantic or custom icon with a typed menu command.
-    #[cfg(feature = "custom-icons")]
+    #[cfg(feature = "static-icons")]
     pub fn command_icon(mut self, command: Command, icon: impl Into<crate::IconSource>) -> Self {
         self.command_icons
             .retain(|(candidate, _)| *candidate != command);
         self.command_icons.push((command, icon.into()));
         self
     }
-    #[cfg(feature = "custom-icons")]
+    #[cfg(feature = "static-icons")]
     pub(crate) fn icon_for_command(&self, command: &Command) -> Option<&crate::IconSource> {
         self.command_icons
             .iter()
@@ -268,7 +268,7 @@ impl MenuSpec {
     }
     pub fn new() -> Self {
         Self {
-            #[cfg(feature = "custom-icons")]
+            #[cfg(feature = "static-icons")]
             command_icons: Vec::new(),
             id: None,
             title: None,

@@ -59,6 +59,69 @@ impl ImageFrame {
         .map(Self)
         .map_err(super::Error)
     }
+
+    /// Size of the shared decoded pixels in bytes.
+    pub fn decoded_bytes(&self) -> usize {
+        self.0.decoded_bytes()
+    }
+}
+
+/// A byte-bounded, application-owned cache for images loaded on demand.
+/// Include the image revision in the key, or remove the key when its source changes.
+#[cfg(feature = "image-preview")]
+pub struct ImageFrameCache<K>(crate::ZsImageFrameCache<K>);
+
+#[cfg(feature = "image-preview")]
+impl<K: Clone + Eq + std::hash::Hash> ImageFrameCache<K> {
+    /// Sets separate limits for total decoded bytes and number of entries.
+    pub fn new(max_decoded_bytes: usize, max_entries: usize) -> Self {
+        Self(crate::ZsImageFrameCache::with_limits(
+            max_decoded_bytes,
+            max_entries,
+        ))
+    }
+    /// Returns a shared frame and updates its recency.
+    pub fn get(&mut self, key: &K) -> Option<ImageFrame> {
+        self.0.get(key).map(ImageFrame)
+    }
+    /// Retains a decoded frame when it fits the configured limits.
+    pub fn insert(&mut self, key: K, frame: ImageFrame) -> bool {
+        self.0.insert(key, frame.0)
+    }
+    /// Number of retained entries.
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+    /// Whether there are no retained entries.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+    /// Calls the decoder only on a miss. Oversized frames are returned uncached.
+    pub fn get_or_try_insert_with<E>(
+        &mut self,
+        key: K,
+        decode: impl FnOnce() -> Result<ImageFrame, E>,
+    ) -> Result<ImageFrame, E> {
+        self.0
+            .get_or_try_insert_with(key, || decode().map(|frame| frame.0))
+            .map(ImageFrame)
+    }
+    /// Evicts an old source revision.
+    pub fn remove(&mut self, key: &K) -> Option<ImageFrame> {
+        self.0.remove(key).map(ImageFrame)
+    }
+    /// Changes the cache budget and evicts immediately when needed.
+    pub fn set_byte_budget(&mut self, bytes: usize) {
+        self.0.set_byte_budget(bytes);
+    }
+    /// Returns the total decoded bytes charged to this cache.
+    pub fn decoded_bytes(&self) -> usize {
+        self.0.decoded_bytes()
+    }
+    /// Drops all cache-owned frames without invalidating images in a current View.
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
 }
 
 /// How the decoded image fits its allocated rectangle.

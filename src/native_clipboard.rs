@@ -1,6 +1,13 @@
 use crate::{ClipboardData, ZsuiError, ZsuiResult};
 
-#[cfg(all(feature = "clipboard", target_os = "linux", not(target_env = "ohos")))]
+#[cfg(all(
+    any(
+        feature = "clipboard",
+        all(feature = "text-input-core", feature = "linux-direct-host")
+    ),
+    target_os = "linux",
+    not(target_env = "ohos")
+))]
 thread_local! {
     /// X11 clipboard contents are owned by the connection that published them.
     /// Keep that connection alive for the UI thread instead of dropping it at
@@ -9,7 +16,14 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-#[cfg(all(feature = "clipboard", target_os = "linux", not(target_env = "ohos")))]
+#[cfg(all(
+    any(
+        feature = "clipboard",
+        all(feature = "text-input-core", feature = "linux-direct-host")
+    ),
+    target_os = "linux",
+    not(target_env = "ohos")
+))]
 fn with_arboard_clipboard<T>(
     operation: &'static str,
     action: impl FnOnce(&mut arboard::Clipboard) -> ZsuiResult<T>,
@@ -37,7 +51,10 @@ fn with_arboard_clipboard<T>(
 }
 
 #[cfg(all(
-    feature = "clipboard",
+    any(
+        feature = "clipboard",
+        all(windows, feature = "windows-host", feature = "text-input-core")
+    ),
     not(all(target_os = "linux", not(target_env = "ohos")))
 ))]
 fn with_arboard_clipboard<T>(
@@ -79,6 +96,49 @@ pub(crate) fn native_clipboard_text_write(
             "clipboard_files",
             "the native file clipboard service is not connected",
         )),
+    }
+}
+
+// Editors only request plain text. Avoid reading file lists, decoding
+// images or retrying image formats during a normal paste.
+#[cfg(all(
+    feature = "text-input-core",
+    any(
+        all(windows, feature = "windows-host"),
+        all(
+            target_os = "linux",
+            not(target_env = "ohos"),
+            feature = "linux-direct-host"
+        )
+    )
+))]
+pub(crate) mod editor {
+    use super::*;
+
+    pub(crate) struct TextClipboard;
+
+    impl crate::ClipboardService for TextClipboard {
+        fn read_clipboard(&mut self) -> ZsuiResult<Option<ClipboardData>> {
+            with_arboard_clipboard("paste_text", |clipboard| match clipboard.get_text() {
+                Ok(text) => Ok(Some(ClipboardData::Text(text))),
+                Err(arboard::Error::ContentNotAvailable) => Ok(None),
+                Err(error) => Err(ZsuiError::host("paste_text", error.to_string())),
+            })
+        }
+
+        fn write_clipboard(&mut self, data: &ClipboardData) -> ZsuiResult<()> {
+            let ClipboardData::Text(text) = data else {
+                return Err(ZsuiError::unsupported(
+                    "copy_text",
+                    "the editor accepts only text",
+                ));
+            };
+            with_arboard_clipboard("copy_text", |clipboard| {
+                clipboard
+                    .set_text(text.as_str())
+                    .map_err(|error| ZsuiError::host("copy_text", error.to_string()))
+            })
+        }
     }
 }
 

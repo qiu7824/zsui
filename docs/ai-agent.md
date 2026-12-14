@@ -65,6 +65,7 @@ and is not part of normal task context.
 | `desktop-hosts` | Windows/macOS/Linux host and capability boundaries |
 | `mobile-hosts` | Android Activity contracts/proof |
 | `product-adapter` | Product boundary, runtime harness, command executors |
+| `maintenance` | ZSUI maintenance plan, progress and explicitly requested continuation (持续维护、查看进度、继续维护) |
 | `completion-audit` | Full progress, component count, platform evidence |
 | `release` | Formatting, tests, feature matrix, docs and release checks |
 

@@ -1,8 +1,25 @@
+#[cfg(feature = "button")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum ButtonFace {
+    #[default]
+    Label,
+    Content,
+    UnstyledContent,
+}
+
 #[derive(Debug, Clone, Default)]
 struct ViewMetadata {
+    #[cfg(feature = "list")]
+    list_item_content: bool,
+    #[cfg(feature = "list")]
+    selection_border: Option<ThemeColorToken>,
+    #[cfg(feature = "button")]
+    button_face: ButtonFace,
+    #[cfg(feature = "button")]
+    pressed_scale: Option<u16>,
     max_width: Option<Dp>,
     max_height: Option<Dp>,
-    #[cfg(feature = "custom-icons")]
+    #[cfg(feature = "static-icons")]
     icon_source: Option<crate::IconSource>,
     #[cfg(feature = "tooltip")]
     tooltip: Option<crate::ZsTooltipSpec>,
@@ -15,9 +32,17 @@ struct ViewMetadata {
 }
 impl ViewMetadata {
     const EMPTY: Self = Self {
+        #[cfg(feature = "list")]
+        list_item_content: false,
+        #[cfg(feature = "list")]
+        selection_border: None,
+        #[cfg(feature = "button")]
+        button_face: ButtonFace::Label,
+        #[cfg(feature = "button")]
+        pressed_scale: None,
         max_width: None,
         max_height: None,
-        #[cfg(feature = "custom-icons")]
+        #[cfg(feature = "static-icons")]
         icon_source: None,
         #[cfg(feature = "tooltip")]
         tooltip: None,
@@ -37,6 +62,122 @@ impl ViewMetadata {
     };
 }
 impl<Msg> ViewNode<Msg> {
+    /// A decorative subtree cannot silently hide an editor, nested action,
+    /// native child or another independent interaction. Check before mounting.
+    #[cfg(any(feature = "button", feature = "list"))]
+    pub(crate) fn is_decorative_content(&self, allow_row_label: bool) -> bool {
+        if self.memo.is_some() {
+            return false;
+        }
+        #[cfg(feature = "accessibility")]
+        if !allow_row_label && self.metadata().accessibility.is_some() {
+            return false;
+        }
+        #[cfg(not(feature = "accessibility"))]
+        let _ = allow_row_label;
+        #[cfg(feature = "scroll")]
+        if self.style.overflow_y == ViewOverflow::Auto {
+            return false;
+        }
+        #[cfg(feature = "tooltip")]
+        if self.metadata().tooltip.is_some() {
+            return false;
+        }
+        #[cfg(feature = "native-host")]
+        if self.native_host.is_some() {
+            return false;
+        }
+        #[cfg(feature = "native-window-events")]
+        if self.native_window_handler.is_some() {
+            return false;
+        }
+        #[cfg(feature = "windows-shell")]
+        if self.file_drop_handler.is_some() {
+            return false;
+        }
+        #[cfg(feature = "window-chrome")]
+        if self.window_drag_region || self.window_state_message.is_some() {
+            return false;
+        }
+        #[cfg(feature = "shortcuts")]
+        if !self.shortcuts.is_empty() {
+            return false;
+        }
+        match &self.kind {
+            ViewNodeKind::Stack { .. } | ViewNodeKind::Spacer => {}
+            #[cfg(feature = "grid")]
+            ViewNodeKind::Grid { .. } => {}
+            #[cfg(feature = "label")]
+            ViewNodeKind::Text { .. } => {}
+            #[cfg(feature = "icon")]
+            ViewNodeKind::Icon { .. } => {}
+            #[cfg(feature = "image-preview")]
+            ViewNodeKind::ImagePreview { .. } => {}
+            #[cfg(feature = "canvas")]
+            ViewNodeKind::Canvas {
+                on_click: None,
+                on_hover: None,
+                on_pointer: None,
+                ..
+            } => {}
+            _ => return false,
+        }
+        self.children
+            .iter()
+            .all(|child| child.is_decorative_content(false))
+    }
+
+    #[cfg(feature = "list")]
+    pub(crate) fn with_list_item_content(mut self) -> Self {
+        self.metadata_mut().list_item_content = true;
+        #[cfg(feature = "accessibility")]
+        if self
+            .metadata()
+            .accessibility
+            .as_ref()
+            .is_some_and(|spec| spec.label.is_none())
+        {
+            let name = self.accessibility_text_summary();
+            if let Some(spec) = self.metadata_mut().accessibility.as_mut() {
+                spec.label = name;
+            }
+        }
+        self
+    }
+
+    #[cfg(all(feature = "ui-document-runtime", feature = "list"))]
+    pub(crate) fn with_selection_border(mut self, color: ThemeColorToken) -> Self {
+        self.metadata_mut().selection_border = Some(color);
+        self
+    }
+    #[cfg(feature = "button")]
+    pub(crate) fn with_button_content(mut self, content: ViewNode<Msg>) -> Self {
+        self.style.min_height = self.style.height.take();
+        self.metadata_mut().button_face = ButtonFace::Content;
+        self.children.push(content);
+        self
+    }
+
+    #[cfg(feature = "button")]
+    pub(crate) fn without_button_chrome(mut self) -> Self {
+        self.metadata_mut().button_face = ButtonFace::UnstyledContent;
+        // Only the decorative subtree and explicit constraints determine size.
+        self.style.min_width = None;
+        self.style.min_height = None;
+        self.typography_scaled_height = false;
+        self
+    }
+
+    #[cfg(feature = "button")]
+    fn has_button_content(&self) -> bool {
+        self.metadata().button_face != ButtonFace::Label
+    }
+
+    #[cfg(feature = "button")]
+    pub(crate) fn with_pressed_scale(mut self, per_mille: u16) -> Self {
+        self.metadata_mut().pressed_scale = Some(per_mille);
+        self
+    }
     fn paints_own_surface(&self) -> bool {
         match self.kind {
             #[cfg(feature = "button")]
@@ -69,7 +210,7 @@ impl<Msg> ViewNode<Msg> {
         self
     }
     /// Assigns an application vector or semantic icon to a standard icon/button.
-    #[cfg(feature = "custom-icons")]
+    #[cfg(feature = "static-icons")]
     pub fn icon_source(mut self, source: impl Into<crate::IconSource>) -> Self {
         let source = source.into();
         let symbol = match &source {
@@ -104,7 +245,7 @@ impl<Msg> ViewNode<Msg> {
     }
     #[cfg(feature = "button")]
     fn button_leading_icon(&self) -> Option<crate::ZsIcon> {
-        #[cfg(feature = "custom-icons")]
+        #[cfg(feature = "static-icons")]
         if let Some(source) = &self.metadata().icon_source {
             return Some(match source {
                 crate::IconSource::Semantic(icon) => *icon,
@@ -121,6 +262,9 @@ impl<Msg> ViewNode<Msg> {
         label: &str,
         style: SemanticTextStyle,
     ) {
+        if self.has_button_content() {
+            return;
+        }
         let mut content = button_content_bounds(bounds, self.resolved_padding(), cx.dpi);
         if let Some(icon) = self.button_leading_icon() {
             let side = self
@@ -215,6 +359,22 @@ impl<Msg> ViewNode<Msg> {
             .round_i32()
             .max(0)
             .saturating_add(sides[axis + 2].to_px(dpi).round_i32().max(0))
+    }
+    fn intrinsic_horizontal_padding_px(&self, dpi: Dpi) -> i32 {
+        let padding = self.padding_extent_px(dpi, false);
+        #[cfg(feature = "list")]
+        if let Some(inset) = self.list_item_horizontal_inset {
+            // Layout insets a row's children; plain labels apply it at paint.
+            #[cfg(feature = "label")]
+            let label = matches!(self.kind, ViewNodeKind::Text { .. });
+            #[cfg(not(feature = "label"))]
+            let label = false;
+            if label || !self.children.is_empty() {
+                return padding
+                    .saturating_add(inset.to_px(dpi).round_i32().max(0).saturating_mul(2));
+            }
+        }
+        padding
     }
     fn resolved_gap(&self) -> Option<Dp> {
         self.style.gap.or_else(|| {
@@ -321,12 +481,12 @@ impl<Msg> ViewNode<Msg> {
             if let (Some(bounds), ViewNodeKind::Textbox { multiline, .. }) =
                 (self.bounds, &self.kind)
             {
-                if self.effective_font().is_some() || self.resolved_padding().is_some() {
-                    return Some((
-                        text_input_content_bounds(bounds, self.resolved_padding(), self.layout_dpi),
-                        *multiline,
-                    ));
-                }
+                // The platform preset may have asymmetric insets even when
+                // the application has supplied neither padding nor a font.
+                return Some((
+                    text_input_content_bounds(bounds, self.resolved_padding(), self.layout_dpi),
+                    *multiline,
+                ));
             }
         }
         self.children
@@ -344,6 +504,13 @@ impl<Msg> ViewNode<Msg> {
             (Some(local), None) => Some(local.clone()),
             (None, parent) => parent.clone(),
         };
+        if let Some(memo) = self.memo.as_mut() {
+            if memo.inherited != inherited {
+                memo.layout = None;
+                memo.intrinsic = MemoIntrinsic::default();
+                memo.inherited = inherited.clone();
+            }
+        }
         if self.metadata().effective != effective {
             self.metadata_mut().effective = effective;
         }
@@ -372,6 +539,10 @@ impl<Msg> ViewNode<Msg> {
 impl ViewPaintCx {
     fn begin_appearance<Msg>(&mut self, node: &ViewNode<Msg>) {
         let mut appearance = node.effective_appearance().cloned();
+        #[cfg(feature = "button")]
+        if node.metadata().pressed_scale.is_some() && appearance.is_none() {
+            appearance = Some(Arc::new(crate::Appearance::default()));
+        }
         if node.style.background.is_some()
             || node.style.border.is_some()
             || node.style.radius.is_some()
@@ -397,7 +568,7 @@ impl ViewPaintCx {
                 .or(local.states.normal.radius);
             appearance = Some(Arc::new(local));
         }
-        #[cfg(feature = "custom-icons")]
+        #[cfg(feature = "static-icons")]
         let appearance = appearance.or_else(|| {
             node.metadata()
                 .icon_source
@@ -418,10 +589,15 @@ impl ViewPaintCx {
                     widget: node.id,
                     bounds,
                     fixed_icon_slots,
+                    #[cfg(feature = "button")]
+                    press_transform: node
+                        .metadata()
+                        .pressed_scale
+                        .map(|scale| (scale, self.plan.commands.len()..self.plan.commands.len())),
                     style: appearance.clone(),
                     state: node.appearance_state(),
                     commands: Vec::new(),
-                    #[cfg(feature = "custom-icons")]
+                    #[cfg(feature = "static-icons")]
                     icon_source: node.metadata().icon_source.clone(),
                 });
             Some(index)
@@ -431,7 +607,13 @@ impl ViewPaintCx {
         self.appearance_stack.push(record);
     }
     fn end_appearance(&mut self) {
-        self.appearance_stack.pop();
+        let _record = self.appearance_stack.pop().flatten();
+        #[cfg(feature = "button")]
+        if let Some((_, range)) =
+            _record.and_then(|index| self.plan.appearance[index].press_transform.as_mut())
+        {
+            range.end = self.plan.commands.len();
+        }
     }
 
     #[cfg(feature = "tabs")]
@@ -469,10 +651,12 @@ impl ViewPaintCx {
                     widget,
                     bounds: header.bounds,
                     fixed_icon_slots: true,
+                    #[cfg(feature = "button")]
+                    press_transform: None,
                     style: appearance.clone(),
                     state,
                     commands: Vec::new(),
-                    #[cfg(feature = "custom-icons")]
+                    #[cfg(feature = "static-icons")]
                     icon_source: None,
                 });
             self.appearance_stack.push(Some(index));

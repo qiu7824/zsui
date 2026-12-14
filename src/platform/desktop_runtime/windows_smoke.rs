@@ -1,26 +1,12 @@
+use super::super::PendingSmokeReport;
 use super::DesktopSmokeRequest;
 use crate::{
-    native::{
-        menu_command_count, record_draw_plan_smoke, record_native_view_text_input_script_evidence,
-        NativeViewInputRuntime,
-    },
-    NativeDrawPlan, NativeStatusItemHost, NativeStatusItemPresentation, NativeStatusItemRequest,
-    NativeStatusMenuCommandResult, NativeViewKey, NativeViewSmokeInput,
-    NativeWindowSmokeRunOptions, NativeWindowSmokeRunReport, Point, WindowSpec, ZsShellRuntime,
-    ZsuiError, ZsuiResult,
+    native::record_native_view_text_input_script_evidence, NativeDrawPlan, NativeStatusItemHost,
+    NativeStatusItemPresentation, NativeStatusItemRequest, NativeStatusMenuCommandResult,
+    NativeViewKey, NativeViewSmokeInput, NativeWindowSmokeRunReport, Point, ZsuiError, ZsuiResult,
 };
 
-pub(super) fn run(request: DesktopSmokeRequest) -> ZsuiResult<NativeWindowSmokeRunReport> {
-    run_native_window_smoke_event_loop(
-        request.windows,
-        request.draw_plans,
-        request.view_runtime,
-        request.shell_runtime,
-        request.options,
-    )
-}
-
-#[cfg(all(windows, feature = "windows-win32"))]
+#[cfg(all(windows, feature = "windows-host"))]
 fn record_windows_win32_view_input_report(
     report: &mut NativeWindowSmokeRunReport,
     input: &crate::windows_win32_host::WindowsWin32ViewInputDispatchReport,
@@ -168,14 +154,14 @@ fn record_windows_win32_view_input_report(
     report.events.extend(input.events.clone());
 }
 
-#[cfg(all(windows, feature = "windows-win32"))]
+#[cfg(all(windows, feature = "windows-host"))]
 fn windows_lparam_from_point(point: Point) -> isize {
     let x = point.x as i16 as u16 as u32;
     let y = point.y as i16 as u16 as u32;
     ((y << 16) | x) as isize
 }
 
-#[cfg(all(windows, feature = "windows-win32"))]
+#[cfg(all(windows, feature = "windows-host"))]
 fn post_windows_native_view_input(
     hwnd: windows_sys::Win32::Foundation::HWND,
     input: &NativeViewSmokeInput,
@@ -275,7 +261,7 @@ fn post_windows_native_view_input(
     }
 }
 
-#[cfg(all(windows, feature = "windows-win32"))]
+#[cfg(all(windows, feature = "windows-host"))]
 fn windows_wparam_from_pointer(
     button: crate::ZsPointerButton,
     modifiers: crate::ZsPointerModifiers,
@@ -293,13 +279,13 @@ fn windows_wparam_from_pointer(
     value
 }
 
-#[cfg(all(windows, feature = "windows-win32"))]
+#[cfg(all(windows, feature = "windows-host"))]
 fn windows_wparam_from_scroll_delta_y(delta_y: i32) -> usize {
     let wheel_delta = ((-(delta_y as f32) / 48.0) * 120.0).round() as i16;
     ((wheel_delta as u16 as usize) << 16) & 0xffff_0000
 }
 
-#[cfg(all(windows, feature = "windows-win32"))]
+#[cfg(all(windows, feature = "windows-host"))]
 fn windows_wparam_from_native_view_key(key: NativeViewKey) -> usize {
     match key {
         NativeViewKey::Enter => 0x0d,
@@ -317,7 +303,7 @@ fn windows_wparam_from_native_view_key(key: NativeViewKey) -> usize {
     }
 }
 
-#[cfg(all(windows, feature = "windows-win32"))]
+#[cfg(all(windows, feature = "windows-host"))]
 fn win32_client_size(hwnd: windows_sys::Win32::Foundation::HWND) -> Result<crate::Size, String> {
     use windows_sys::Win32::{Foundation::RECT, UI::WindowsAndMessaging::GetClientRect};
     let mut rect = RECT {
@@ -335,7 +321,7 @@ fn win32_client_size(hwnd: windows_sys::Win32::Foundation::HWND) -> Result<crate
     })
 }
 
-#[cfg(all(windows, feature = "windows-win32"))]
+#[cfg(all(windows, feature = "windows-host"))]
 fn request_win32_client_resize(
     hwnd: windows_sys::Win32::Foundation::HWND,
     requested: crate::Size,
@@ -383,60 +369,34 @@ fn request_win32_client_resize(
     Ok(initial)
 }
 
-#[cfg(all(windows, feature = "windows-win32"))]
-fn run_native_window_smoke_event_loop(
-    windows: Vec<WindowSpec>,
-    draw_plans: Vec<Option<NativeDrawPlan>>,
-    view_runtime: NativeViewInputRuntime,
-    shell_runtime: Option<ZsShellRuntime>,
-    options: NativeWindowSmokeRunOptions,
-) -> ZsuiResult<NativeWindowSmokeRunReport> {
+#[cfg(all(windows, feature = "windows-host"))]
+pub(super) fn run(mut request: DesktopSmokeRequest) -> ZsuiResult<NativeWindowSmokeRunReport> {
     use std::{thread, time::Duration};
     use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
 
-    if windows.is_empty() {
-        return Ok(NativeWindowSmokeRunReport::empty(options));
+    if request.windows.is_empty() {
+        return Ok(NativeWindowSmokeRunReport::empty(request.options));
     }
-
-    let mut report = NativeWindowSmokeRunReport {
-        requested_window_count: windows.len(),
-        window_menu_requested_count: windows
-            .iter()
-            .filter(|window| window.menu.is_some())
-            .count(),
-        window_menu_native_command_count: windows
-            .iter()
-            .filter_map(|window| window.menu.as_ref())
-            .map(menu_command_count)
-            .sum(),
-        auto_close_after_ms: options.auto_close_after_ms,
-        ..NativeWindowSmokeRunReport::empty(options.clone())
-    };
+    let typography_scale = request
+        .draw_plans
+        .first()
+        .and_then(Option::as_ref)
+        .map(NativeDrawPlan::typography_scale)
+        .unwrap_or(1.0);
+    let hit_targets = request.view_runtime.hit_target_count();
+    let shell = request.shell_runtime.take();
+    let (
+        PendingSmokeReport {
+            windows,
+            options,
+            mut report,
+        },
+        views,
+    ) = request.into_native_launch();
     record_native_view_text_input_script_evidence(&mut report, &options.native_view_inputs);
-    record_draw_plan_smoke(&mut report, &draw_plans);
-    report.native_view_hit_target_count = view_runtime.hit_target_count();
-    let input_routes =
-        match crate::windows_win32_host::windows_win32_view_input_route(&view_runtime) {
-            Some(route) => vec![Some(route)],
-            None => Vec::new(),
-        };
-    let shell_routes = match shell_runtime {
-        Some(runtime) => vec![Some(
-            crate::windows_win32_host::WindowsWin32ShellInputRoute::new(runtime),
-        )],
-        None => Vec::new(),
-    };
-    let handles = crate::windows_win32_host::create_owned_windows_for_specs_with_routes(
-        &windows,
-        &draw_plans,
-        &input_routes,
-        &shell_routes,
-    )
-    .map_err(|err| {
-        report.startup_error = Some(err.to_string());
-        report.events.push("startup_error".to_string());
-        err
-    })?;
+    report.native_view_hit_target_count = hit_targets;
+    let handles =
+        crate::windows_win32_host::create_owned_windows_for_launch(&windows, views, [shell])?;
 
     report.created_window_count = handles.len();
     report.window_menu_attached_count = report.window_menu_requested_count;
@@ -570,44 +530,45 @@ fn run_native_window_smoke_event_loop(
         _status_item_host = Some(host);
     }
 
+    let hwnd = handles[0].main();
+    let mut dispatch = |input: &NativeViewSmokeInput| {
+        if matches!(input, NativeViewSmokeInput::Click(_)) {
+            let before = crate::windows_win32_host::handled_pointer_events(hwnd);
+            post_windows_native_view_input(hwnd, input);
+            let after = crate::windows_win32_host::handled_pointer_events(hwnd);
+            report.native_view_click_count += 1;
+            report.native_view_unhandled_click_count += usize::from(before == after);
+        } else {
+            post_windows_native_view_input(hwnd, input);
+        }
+    };
     if options.native_view_inputs.is_empty() {
         let mut click_points = options.native_view_click_points.iter();
         if !options.native_view_text_inputs.is_empty() {
             if let Some(point) = click_points.next() {
-                post_windows_native_view_input(
-                    handles[0].main(),
-                    &NativeViewSmokeInput::Click(*point),
-                );
+                dispatch(&NativeViewSmokeInput::Click(*point));
             }
         }
         for text in &options.native_view_text_inputs {
-            post_windows_native_view_input(
-                handles[0].main(),
-                &NativeViewSmokeInput::Text(text.clone()),
-            );
+            dispatch(&NativeViewSmokeInput::Text(text.clone()));
         }
         for point in click_points {
-            post_windows_native_view_input(handles[0].main(), &NativeViewSmokeInput::Click(*point));
+            dispatch(&NativeViewSmokeInput::Click(*point));
         }
         for key in &options.native_view_key_downs {
-            post_windows_native_view_input(handles[0].main(), &NativeViewSmokeInput::KeyDown(*key));
+            dispatch(&NativeViewSmokeInput::KeyDown(*key));
         }
         for (point, delta_y) in &options.native_view_scroll_inputs {
-            post_windows_native_view_input(
-                handles[0].main(),
-                &NativeViewSmokeInput::Scroll {
-                    point: *point,
-                    delta_y: *delta_y,
-                },
-            );
+            dispatch(&NativeViewSmokeInput::Scroll {
+                point: *point,
+                delta_y: *delta_y,
+            });
         }
     } else {
         for input in &options.native_view_inputs {
-            let resolved = crate::windows_win32_host::resolve_windows_win32_view_smoke_input(
-                handles[0].main(),
-                input,
-            );
-            post_windows_native_view_input(handles[0].main(), &resolved);
+            let resolved =
+                crate::windows_win32_host::resolve_windows_win32_view_smoke_input(hwnd, input)?;
+            dispatch(&resolved);
         }
     }
 
@@ -619,11 +580,6 @@ fn run_native_window_smoke_event_loop(
     let resize_request = options.native_window_resize;
     let screenshot_file = report.screenshot_file.clone();
     let screenshot_handle = handles[0].main() as isize;
-    let typography_scale = draw_plans
-        .first()
-        .and_then(Option::as_ref)
-        .map(NativeDrawPlan::typography_scale)
-        .unwrap_or(1.0);
     let capture_delay = screenshot_file
         .as_ref()
         .map(|_| {
@@ -766,16 +722,6 @@ fn run_native_window_smoke_event_loop(
             record_windows_win32_view_input_report(&mut report, &input_report);
         }
     }
-    report.native_view_click_count += if options.native_view_inputs.is_empty() {
-        options.native_view_click_points.len()
-    } else {
-        options
-            .native_view_inputs
-            .iter()
-            .filter(|input| matches!(input, NativeViewSmokeInput::Click(_)))
-            .count()
-    };
-
     if options.require_visible_window && !report.visible_window_was_created() {
         return Err(ZsuiError::host(
             "native_window_smoke",
@@ -818,13 +764,13 @@ fn run_native_window_smoke_event_loop(
     Ok(report)
 }
 
-#[cfg(all(windows, feature = "windows-win32"))]
+#[cfg(all(windows, feature = "windows-host"))]
 struct Win32WindowDeviceContext {
     hwnd: windows_sys::Win32::Foundation::HWND,
     dc: windows_sys::Win32::Graphics::Gdi::HDC,
 }
 
-#[cfg(all(windows, feature = "windows-win32"))]
+#[cfg(all(windows, feature = "windows-host"))]
 impl Win32WindowDeviceContext {
     fn acquire(hwnd: windows_sys::Win32::Foundation::HWND) -> Result<Self, String> {
         let dc = unsafe { windows_sys::Win32::Graphics::Gdi::GetDC(hwnd) };
@@ -840,7 +786,7 @@ impl Win32WindowDeviceContext {
     }
 }
 
-#[cfg(all(windows, feature = "windows-win32"))]
+#[cfg(all(windows, feature = "windows-host"))]
 impl Drop for Win32WindowDeviceContext {
     fn drop(&mut self) {
         if !self.dc.is_null() {
@@ -851,12 +797,12 @@ impl Drop for Win32WindowDeviceContext {
     }
 }
 
-#[cfg(all(windows, feature = "windows-win32"))]
+#[cfg(all(windows, feature = "windows-host"))]
 struct Win32CompatibleDeviceContext {
     dc: windows_sys::Win32::Graphics::Gdi::HDC,
 }
 
-#[cfg(all(windows, feature = "windows-win32"))]
+#[cfg(all(windows, feature = "windows-host"))]
 impl Win32CompatibleDeviceContext {
     fn create(source: windows_sys::Win32::Graphics::Gdi::HDC) -> Result<Self, String> {
         let dc = unsafe { windows_sys::Win32::Graphics::Gdi::CreateCompatibleDC(source) };
@@ -872,7 +818,7 @@ impl Win32CompatibleDeviceContext {
     }
 }
 
-#[cfg(all(windows, feature = "windows-win32"))]
+#[cfg(all(windows, feature = "windows-host"))]
 impl Drop for Win32CompatibleDeviceContext {
     fn drop(&mut self) {
         if !self.dc.is_null() {
@@ -883,12 +829,12 @@ impl Drop for Win32CompatibleDeviceContext {
     }
 }
 
-#[cfg(all(windows, feature = "windows-win32"))]
+#[cfg(all(windows, feature = "windows-host"))]
 struct Win32CompatibleBitmap {
     bitmap: windows_sys::Win32::Graphics::Gdi::HBITMAP,
 }
 
-#[cfg(all(windows, feature = "windows-win32"))]
+#[cfg(all(windows, feature = "windows-host"))]
 impl Win32CompatibleBitmap {
     fn create(
         dc: windows_sys::Win32::Graphics::Gdi::HDC,
@@ -913,7 +859,7 @@ impl Win32CompatibleBitmap {
     }
 }
 
-#[cfg(all(windows, feature = "windows-win32"))]
+#[cfg(all(windows, feature = "windows-host"))]
 impl Drop for Win32CompatibleBitmap {
     fn drop(&mut self) {
         if !self.bitmap.is_null() {
@@ -924,13 +870,13 @@ impl Drop for Win32CompatibleBitmap {
     }
 }
 
-#[cfg(all(windows, feature = "windows-win32"))]
+#[cfg(all(windows, feature = "windows-host"))]
 struct Win32SelectedGdiObject {
     dc: windows_sys::Win32::Graphics::Gdi::HDC,
     old: windows_sys::Win32::Graphics::Gdi::HGDIOBJ,
 }
 
-#[cfg(all(windows, feature = "windows-win32"))]
+#[cfg(all(windows, feature = "windows-host"))]
 impl Win32SelectedGdiObject {
     fn select(
         dc: windows_sys::Win32::Graphics::Gdi::HDC,
@@ -948,7 +894,7 @@ impl Win32SelectedGdiObject {
     }
 }
 
-#[cfg(all(windows, feature = "windows-win32"))]
+#[cfg(all(windows, feature = "windows-host"))]
 impl Drop for Win32SelectedGdiObject {
     fn drop(&mut self) {
         if !self.dc.is_null() && !self.old.is_null() {
@@ -959,7 +905,7 @@ impl Drop for Win32SelectedGdiObject {
     }
 }
 
-#[cfg(all(windows, feature = "windows-win32"))]
+#[cfg(all(windows, feature = "windows-host"))]
 fn capture_win32_hwnd_png(
     hwnd: windows_sys::Win32::Foundation::HWND,
     path: &str,
@@ -1052,7 +998,7 @@ fn capture_win32_hwnd_png(
     ))
 }
 
-#[cfg(all(windows, feature = "windows-win32"))]
+#[cfg(all(windows, feature = "windows-host"))]
 fn win32_capture_evidence(
     pixel_width: u32,
     pixel_height: u32,
@@ -1077,7 +1023,7 @@ fn win32_capture_evidence(
     }
 }
 
-#[cfg(all(windows, feature = "windows-win32"))]
+#[cfg(all(windows, feature = "windows-host"))]
 fn bgra_to_rgba(bgra: &[u8]) -> Vec<u8> {
     let mut rgba = Vec::with_capacity(bgra.len());
     for pixel in bgra.chunks_exact(4) {
@@ -1089,7 +1035,7 @@ fn bgra_to_rgba(bgra: &[u8]) -> Vec<u8> {
     rgba
 }
 
-#[cfg(all(windows, feature = "windows-win32"))]
+#[cfg(all(windows, feature = "windows-host"))]
 fn write_rgba_png(
     path: &std::path::Path,
     width: u32,
