@@ -424,7 +424,9 @@ impl ZsIcon {
             Self::Warning => "\u{E7BA}",
             Self::Error => "\u{E783}",
             Self::Minimize => "\u{E921}",
-            Self::Close => "\u{E8BB}",
+            // Content dismissals and tab actions use the regular X. The
+            // window manager owns the heavier ChromeClose caption glyph.
+            Self::Close => "\u{E711}",
             Self::Text | Self::Phrase => "\u{E8D2}",
             Self::Image => "\u{E8B9}",
             Self::File => "\u{E8A5}",
@@ -849,6 +851,12 @@ mod tests {
             assert!(icon.gtk_symbolic_name().ends_with("-symbolic"));
             assert!(!icon.sf_symbol_name().is_empty());
         }
+    }
+
+    #[test]
+    fn content_dismissals_use_the_regular_windows_cancel_glyph() {
+        assert_eq!(ZsIcon::Close.windows_fluent_glyph(), "\u{E711}");
+        assert_eq!(ZsIcon::Close.windows_mdl2_glyph(), "\u{E711}");
     }
 
     #[test]

@@ -486,6 +486,10 @@ impl PlatformNavigationItemProfile {
 pub(crate) struct PlatformButtonProfile {
     pub fill: ColorRole,
     pub stroke: Option<ColorRole>,
+    pub leading_icon_size: Dp,
+    pub leading_icon_gap: Dp,
+    pub leading_icon_offset_y: Dp,
+    pub icon_only_size: Dp,
     pub navigation_item: PlatformNavigationItemProfile,
 }
 

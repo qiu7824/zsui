@@ -13,18 +13,34 @@ pub fn icon<Msg>(icon: crate::ZsIcon) -> ViewNode<Msg> {
 }
 
 impl<Msg> ViewNode<Msg> {
-    /// Selects a semantic icon size without exposing target pixel constants.
+    /// Selects a semantic size for standalone icons and button artwork.
     pub fn icon_size(mut self, size: crate::ZsIconSize) -> Self {
         if let ViewNodeKind::Icon { size: current, .. } = &mut self.kind {
             *current = size;
             self.icon_role = None;
+            return self;
         }
-        self
+        self.icon_role(size.role())
     }
 
     /// Uses the platform's glyph metric for a semantic placement role.
     pub fn icon_role(mut self, role: crate::ZsIconRole) -> Self {
-        if matches!(self.kind, ViewNodeKind::Icon { .. }) { self.icon_role = Some(role); }
+        let supported = match self.kind {
+            ViewNodeKind::Icon { .. } => true,
+            #[cfg(feature = "button")]
+            ViewNodeKind::Button {
+                presentation:
+                    ZsButtonPresentation::Standard
+                    | ZsButtonPresentation::Primary
+                    | ZsButtonPresentation::Icon { .. }
+                    | ZsButtonPresentation::Toolbar { .. },
+                ..
+            } => true,
+            _ => false,
+        };
+        if supported {
+            self.icon_role = Some(role);
+        }
         self
     }
 

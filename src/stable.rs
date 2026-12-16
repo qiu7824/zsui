@@ -294,7 +294,8 @@ impl<Message> Element<Message> {
         self.inner = self.inner.invalid(invalid);
         self
     }
-    /// Sets icon artwork size without changing its hit area.
+    /// Sets artwork size. Icon-only buttons keep their hit area. Standalone
+    /// icons and labelled buttons can grow to fit larger artwork.
     pub fn glyph_size(mut self, size: Dp) -> Self {
         self.inner = self.inner.glyph_size(size.into());
         self

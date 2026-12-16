@@ -114,6 +114,188 @@ fn responsive_grid_uses_control_minimums_and_keeps_hit_targets_on_resize() {
 
 #[cfg(all(feature = "button", feature = "static-icons"))]
 #[test]
+fn labelled_buttons_center_the_whole_group_and_keep_the_gap_on_resize() {
+    let label = "保存 Save";
+    for scale in [1.0, 1.25, 1.5, 1.75, 2.0] {
+        let dpi = Dpi::new(96.0 * scale);
+        let px = |v| Dp::new(v).to_px(dpi).round_i32();
+        for action in [button::<()>(label), primary_button(label).enabled(false)] {
+            let mut view = action
+                .icon_source(crate::ZsIcon::Save)
+                .with_platform_style_override(crate::ZsPlatformStyle::Windows);
+            let style = SemanticTextStyle::for_role(TextRole::Button);
+            let mut measures = ViewTextMeasurements::default();
+            measures.insert(
+                label,
+                style,
+                0,
+                crate::Size {
+                    width: px(64.0),
+                    height: px(20.0),
+                },
+            );
+            let measures = Arc::new(measures);
+            for width in [120., 246., 280., 62., 120.] {
+                let bounds = Rect {
+                    x: 19,
+                    y: 8,
+                    width: px(width),
+                    height: px(32.),
+                };
+                view.layout(
+                    &mut ViewLayoutCx::new(bounds, dpi).with_text_measurements(measures.clone()),
+                );
+                let mut paint = ViewPaintCx::new(dpi);
+                view.paint(&mut paint);
+                let plan = paint.into_plan();
+                let icon = plan
+                    .commands
+                    .iter()
+                    .find_map(|cmd| match cmd {
+                        NativeDrawCommand::Icon(icon) => Some(icon.bounds),
+                        _ => None,
+                    })
+                    .unwrap();
+                let text = plan
+                    .commands
+                    .iter()
+                    .find_map(|cmd| match cmd {
+                        NativeDrawCommand::Text(text) => Some(text),
+                        _ => None,
+                    })
+                    .unwrap();
+                assert_eq!(icon.width, px(16.));
+                assert_eq!(text.style.horizontal_align, crate::HorizontalAlign::Start);
+                assert_eq!(text.bounds.x - icon.x - icon.width, px(6.));
+                let inset_top = bounds.y + px(5.);
+                let inset_bottom = bounds.y + bounds.height - px(6.);
+                assert!(icon.y >= inset_top && icon.y + icon.height <= inset_bottom);
+                let center_delta =
+                    (icon.y * 2 + icon.height - inset_top - inset_bottom) as f32 / 2.;
+                assert!((center_delta - 1.5 * scale).abs() <= 0.5);
+                let left = icon.x - bounds.x;
+                let right = bounds.x + bounds.width - text.bounds.x - text.bounds.width;
+                assert!(left.abs_diff(right) <= 1);
+                assert!(left >= px(11.) && right >= px(11.));
+                assert_eq!(
+                    text.bounds.width,
+                    px(64.).min(bounds.width - 2 * px(11.) - px(16.) - px(6.))
+                );
+            }
+        }
+    }
+}
+
+#[cfg(all(feature = "button", feature = "icon"))]
+#[test]
+fn standalone_and_button_artwork_respect_role_overrides_and_icon_button_hit_slots() {
+    let symbol = crate::ZsIcon::Settings;
+    let windows = crate::ZsPlatformStyle::Windows;
+    let square = || icon_button::<()>("Settings", symbol);
+    for (node, slot, art) in [
+        (icon(symbol).glyph_size(Dp::new(28.)), 28, 28),
+        (icon(symbol).glyph_size(Dp::new(16.)), 20, 16),
+        (icon(symbol).icon_role(crate::ZsIconRole::Small), 16, 16),
+        (
+            icon(symbol)
+                .glyph_size(Dp::new(32.))
+                .max_width(Dp::new(24.))
+                .max_height(Dp::new(24.)),
+            24,
+            24,
+        ),
+        (square(), 32, 20),
+        (square().icon_role(crate::ZsIconRole::Small), 32, 16),
+        (square().icon_size(crate::ZsIconSize::Large), 32, 32),
+        (
+            square()
+                .icon_role(crate::ZsIconRole::Small)
+                .glyph_size(Dp::new(24.)),
+            32,
+            24,
+        ),
+    ] {
+        // Use an explicit square for the button constructors on other host platforms.
+        let node = if matches!(node.kind, ViewNodeKind::Button { .. }) {
+            node.width(Dp::new(32.)).height(Dp::new(32.))
+        } else {
+            node
+        };
+        let mut view = row([node.with_platform_style_override(windows)]);
+        view.layout(&mut ViewLayoutCx::new(
+            Rect {
+                x: 0,
+                y: 0,
+                width: 300,
+                height: 80,
+            },
+            Dpi::standard(),
+        ));
+        let outer = view.children[0].bounds().unwrap();
+        let mut paint = ViewPaintCx::new(Dpi::standard());
+        view.paint(&mut paint);
+        let glyph = paint
+            .plan()
+            .commands
+            .iter()
+            .find_map(|cmd| match cmd {
+                NativeDrawCommand::Icon(icon) => Some(icon.bounds),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!((outer.width, outer.height), (slot, slot));
+        assert_eq!((glyph.width, glyph.height), (art, art));
+        assert_eq!(
+            (glyph.x - outer.x, glyph.y - outer.y),
+            ((slot - art) / 2, (slot - art) / 2)
+        );
+    }
+}
+
+#[cfg(all(feature = "grid", feature = "button", feature = "static-icons"))]
+#[test]
+fn responsive_grid_centers_mixed_height_actions_with_matching_hit_targets() {
+    let id = WidgetId(823);
+    for (align, offset) in [
+        (ViewAlign::Auto, 8),
+        (ViewAlign::Start, 0),
+        (ViewAlign::End, 16),
+    ] {
+        let mut grid = responsive_grid(
+            Dp::new(140.),
+            [
+                button("Save")
+                    .icon_source(crate::ZsIcon::Save)
+                    .height(Dp::new(32.))
+                    .id(id)
+                    .on_click(()),
+                toolbar_button("Settings", crate::ZsIcon::Settings).height(Dp::new(48.)),
+            ],
+        )
+        .align(align);
+        grid.layout(&mut ViewLayoutCx::new(
+            Rect {
+                x: 0,
+                y: 10,
+                width: 480,
+                height: 80,
+            },
+            Dpi::standard(),
+        ));
+        let first = grid.children[0].bounds().unwrap();
+        assert_eq!(first.y, 10 + offset);
+        assert_eq!(
+            grid.interaction_plan()
+                .hit_target_for_widget(id)
+                .unwrap()
+                .bounds,
+            first
+        );
+    }
+}
+
+#[cfg(all(feature = "button", feature = "static-icons"))]
+#[test]
 fn mixed_button_labels_share_measured_text_artwork_and_insets_with_paint() {
     let label = "导出 / Save WMWM 已完成";
     for dpi in [Dpi::standard(), Dpi::new(144.)] {

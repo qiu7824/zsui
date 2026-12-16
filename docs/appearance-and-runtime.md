@@ -84,12 +84,19 @@ Raster caches are local to the resource and bounded to 16 entries and 1 MiB.
 
 Use `icon_source` on a standard icon or button. `MenuSpec::command_icon` associates
 resources with typed commands in framework-rendered menu flyouts. Native system
-menu surfaces retain their platform menu contract. `glyph_size` changes the
-logical artwork extent. A standalone icon button keeps its square slot.
-Standard, primary and toolbar buttons measure their visible label with the
-same font, role and alignment used for painting. A leading icon adds its
-resolved width and the content gap. The taller of the label and icon sets the
-content height. Explicit padding replaces the platform insets on both axes.
+menu surfaces retain their platform menu contract.
+
+Standard and primary buttons center the leading icon and label together.
+Extra width stays outside that group. The label uses its native advance at
+the current font and scale. On Windows, a 16 DP leading icon and a 6 DP gap
+pair with the 14 DP label in a 32 DP button. Use `gap` for a different
+spacing or `icon_role(IconRole::Standard)` for a 20 DP Windows glyph.
+The taller of the label and icon sets the content height. Explicit padding
+replaces the platform insets on both axes.
+
+Icon-only buttons keep their square hit area. Toolbar actions remain
+start-aligned and use the platform command-bar metrics. Use the same
+button family for peer actions that should share a baseline and type size.
 For `button_with_content`, the decorative subtree determines the content size
 and the accessible name is independent of that measurement. Optical ink bounds
 are measured separately: equal allocation sizes do not imply identical visible
@@ -116,7 +123,9 @@ let actions = responsive_grid(Dp::new(148.0), [
 ```
 
 The columns share the available width. Each row uses its tallest child after
-text wrapping. Fixed child sizes and maximum dimensions still apply. Use
+text wrapping. Shorter buttons are centered vertically in their row by
+default. Other children start at the top. Use `align` to choose an explicit
+start, center or end alignment. Fixed child sizes and maximum dimensions still apply. Use
 `column_gap` or `row_gap` to override either axis independently.
 
 ## Skipping unchanged updates

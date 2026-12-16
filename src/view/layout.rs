@@ -525,13 +525,26 @@ fn split_child_bounds<Msg>(
                 |child, mut cell| {
                     cell.x = bounds.x.saturating_add(cell.x);
                     cell.y = bounds.y.saturating_add(cell.y);
-                    output.push(constrained_child_bounds(
+                    let mut bounds = constrained_child_bounds(
                         cell,
                         child,
                         dpi,
                         typography_scale,
                         text_measurements,
+                    );
+                    // Align short actions with taller neighbours, just as a
+                    // horizontal stack does. Other content stays top-aligned.
+                    #[cfg(feature = "button")]
+                    let action = matches!(child.kind, ViewNodeKind::Button { .. });
+                    #[cfg(not(feature = "button"))]
+                    let action = false;
+                    bounds.y = bounds.y.saturating_add(cross_axis_offset(
+                        cell.height,
+                        bounds.height,
+                        align,
+                        action,
                     ));
+                    output.push(bounds);
                 },
             );
             output
@@ -1834,7 +1847,7 @@ fn intrinsic_width_uncached<Msg>(
             if node.button_leading_icon().is_some() {
                 label_width
                     .saturating_add(node.button_art_size_px(dpi))
-                    .saturating_add(node.button_label_gap_px(dpi))
+                    .saturating_add(node.button_label_gap_px(label, dpi))
             } else {
                 label_width
             }
@@ -2323,12 +2336,26 @@ fn column_content_height<Msg>(
 
 #[cfg(feature = "icon")]
 fn standalone_icon_size_px<Msg>(node: &ViewNode<Msg>, size: crate::ZsIconSize, dpi: Dpi) -> i32 {
-    node.icon_role
+    let slot = node
+        .icon_role
         .unwrap_or(size.role())
         .logical_size(node.resolved_platform_style())
         .to_px(dpi)
         .round_i32()
-        .max(1)
+        .max(1);
+    // Larger artwork needs room in an auto-sized slot. Honour explicit
+    // dimensions and keep the role's spacing for smaller artwork.
+    let Some(art) = node
+        .effective_appearance()
+        .and_then(|style| style.icon_size)
+    else {
+        return slot;
+    };
+    let mut side = Dp::new(art.dip()).to_px(dpi).round_i32();
+    for limit in [node.style.width, node.style.height].into_iter().flatten() {
+        side = side.min(limit.to_px(dpi).round_i32());
+    }
+    slot.max(side)
 }
 
 #[cfg(feature = "badge")]

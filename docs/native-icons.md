@@ -24,9 +24,11 @@ No Microsoft or Apple icon font is distributed with ZSUI. Windows checks both th
 assuming that a font family contains every semantic symbol. The
 live Windows renderer uses Segoe Fluent Icons first and Segoe MDL2 Assets when
 the Fluent family or glyph is unavailable; complete symbolic vectors cover
-missing native glyphs without a replacement-character box. The optional Win32 Rust text compositor
-rasterizes semantic icon glyphs with grayscale coverage, independently from
-subpixel UI text, so 16–20 epx icons do not inherit colored ClearType fringes.
+missing native glyphs without a replacement-character box. DirectWrite uses
+grayscale antialiasing for icon runs and restores the previous text mode on
+the shared bitmap target. The GDI fallback and optional Rust compositor also
+separate icon coverage from subpixel text. Content dismissals use the regular
+Cancel glyph. Windows retains control of its native title-bar close button.
 
 On a macOS target, `macos-appkit` includes SF Symbol names plus the portable
 fallback catalog. On Linux, the lightweight `linux-direct` profile draws a
@@ -155,7 +157,15 @@ selected MIT Fluent System Icons SVG fallbacks.
 and tree metrics from the current platform profile. `NativeDrawIconCommand::in_slot`
 centers the glyph in its independent layout slot. Aspect fitting never stretches
 an icon to fill a non-square slot, and role changes do not move its hit target.
-View builders support `icon_role`; UI documents accept `icon_role` or `size`,
+View builders accept `icon_role` and `icon_size` for standalone icons and
+the artwork in standard, primary, icon-only and toolbar buttons. An explicit
+`glyph_size` takes precedence. Standalone icons reserve at least their role
+size and grow for larger artwork when unconstrained. Icon-only buttons fit
+artwork within their hit area. Labelled buttons include the icon and gap when
+measuring the group. On Windows the default leading icon is 16 DP, while
+icon-only and toolbar buttons use 20 DP.
+
+UI documents accept `icon_role` or `size`,
 with mutually exclusive validation. The stable facade exposes `Icon`, `IconRole`,
 `IconSize`, `icon`, `icon_button` and `toolbar_button` without native font details.
 

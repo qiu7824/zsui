@@ -179,6 +179,12 @@ pub(super) const fn profile() -> PlatformComponentProfile {
         button: PlatformButtonProfile {
             fill: ColorRole::Control,
             stroke: Some(ColorRole::Border),
+            leading_icon_size: Dp::new(16.0),
+            leading_icon_gap: Dp::new(6.0),
+            // Segoe UI Variable and YaHei UI ink sits below the center of
+            // the line box. Keep the icon near that shared optical center.
+            leading_icon_offset_y: Dp::new(1.5),
+            icon_only_size: Dp::new(20.0),
             navigation_item: PlatformNavigationItemProfile {
                 composition: PlatformNavigationItemComposition::FluentPaneRow,
                 metrics: ZsNavigationItemMetrics {

@@ -10,16 +10,17 @@ use windows::core::{implement, Interface, HRESULT, PCWSTR};
 use windows::Win32::{
     Foundation::COLORREF,
     Graphics::DirectWrite::{
-        DWriteCreateFactory, IDWriteBitmapRenderTarget, IDWriteFactory, IDWriteGdiInterop,
-        IDWriteInlineObject, IDWritePixelSnapping_Impl, IDWriteRenderingParams, IDWriteTextLayout,
-        IDWriteTextLayout4, IDWriteTextRenderer, IDWriteTextRenderer_Impl,
+        DWriteCreateFactory, IDWriteBitmapRenderTarget, IDWriteBitmapRenderTarget1, IDWriteFactory,
+        IDWriteGdiInterop, IDWriteInlineObject, IDWritePixelSnapping_Impl, IDWriteRenderingParams,
+        IDWriteTextLayout, IDWriteTextLayout4, IDWriteTextRenderer, IDWriteTextRenderer_Impl,
         DWRITE_AUTOMATIC_FONT_AXES_OPTICAL_SIZE, DWRITE_FACTORY_TYPE_SHARED,
         DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT, DWRITE_GLYPH_RUN,
         DWRITE_GLYPH_RUN_DESCRIPTION, DWRITE_LINE_METRICS, DWRITE_LINE_SPACING_METHOD_UNIFORM,
         DWRITE_MATRIX, DWRITE_MEASURING_MODE, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
         DWRITE_PARAGRAPH_ALIGNMENT_FAR, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_STRIKETHROUGH,
         DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
-        DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS, DWRITE_TRIMMING,
+        DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_ANTIALIAS_MODE,
+        DWRITE_TEXT_ANTIALIAS_MODE_GRAYSCALE, DWRITE_TEXT_METRICS, DWRITE_TRIMMING,
         DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_UNDERLINE, DWRITE_WORD_WRAPPING_NO_WRAP,
         DWRITE_WORD_WRAPPING_WRAP,
     },
@@ -182,6 +183,28 @@ impl DirectWriteSystem {
     }
 }
 
+// The bitmap target is shared with body text. Restore its original mode even
+// if layout, clipping or a tile transfer fails partway through an icon.
+struct IconAntialiasScope {
+    target: IDWriteBitmapRenderTarget1,
+    previous: DWRITE_TEXT_ANTIALIAS_MODE,
+}
+
+impl IconAntialiasScope {
+    fn enter(target: &IDWriteBitmapRenderTarget) -> windows::core::Result<Self> {
+        let target = target.cast::<IDWriteBitmapRenderTarget1>()?;
+        let previous = unsafe { target.GetTextAntialiasMode() };
+        unsafe { target.SetTextAntialiasMode(DWRITE_TEXT_ANTIALIAS_MODE_GRAYSCALE)? };
+        Ok(Self { target, previous })
+    }
+}
+
+impl Drop for IconAntialiasScope {
+    fn drop(&mut self) {
+        let _ = unsafe { self.target.SetTextAntialiasMode(self.previous) };
+    }
+}
+
 /// Reusable software DirectWrite surface owned by the existing per-window GDI cache.
 ///
 /// The text target is at most 512 × 64 BGRA pixels (128 KiB). A wide line
@@ -281,6 +304,9 @@ impl WindowsDirectWriteState {
         self.ensure_target(system, width, height)?;
         let target = self.bitmap_target.as_ref().expect("target was ensured");
         unsafe { target.SetPixelsPerDip(dpi_scale.max(0.5))? };
+        let _icon_antialias = (style.semantic_role == Some(crate::TextRole::Icon))
+            .then(|| IconAntialiasScope::enter(target))
+            .transpose()?;
 
         let layout = system.text_layout(
             &run.text,
@@ -1187,6 +1213,50 @@ fn user_locale_name() -> Vec<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "rust-text-proof")]
+    #[test]
+    fn directwrite_icons_are_neutral_and_leave_the_shared_text_target_unchanged() {
+        let mut target = WindowsDirectWriteState::default();
+        let mut dib = DirectWriteProofDib::new(176, 40).unwrap();
+        let body = TextStyle::line("Segoe UI", 14.0, Color::rgb(0, 0, 0));
+        let mut icon = TextStyle::line("Segoe MDL2 Assets", 20.0, body.color);
+        icon.semantic_role = Some(crate::TextRole::Icon);
+        icon.line_height = 20.0;
+        icon.ellipsis = false;
+        let mut render = |target: &mut WindowsDirectWriteState, text: &str, style: &TextStyle| {
+            dib.pixels_mut().unwrap().fill(255);
+            let run = TextRun {
+                text: text.to_owned(),
+                bounds: Rect {
+                    x: 0,
+                    y: 0,
+                    width: 176,
+                    height: 40,
+                },
+            };
+            assert!(target.draw_text(dib.dc, &run, style, 1.25));
+            unsafe { GdiFlush() };
+            dib.pixels_mut().unwrap().to_vec()
+        };
+        let before = render(&mut target, "保存 Save", &body);
+        let native = target
+            .bitmap_target
+            .as_ref()
+            .unwrap()
+            .cast::<IDWriteBitmapRenderTarget1>()
+            .unwrap();
+        let initial_mode = unsafe { native.GetTextAntialiasMode() };
+        let pixels = render(
+            &mut target,
+            crate::ZsIcon::Search.windows_mdl2_glyph(),
+            &icon,
+        );
+        assert!(pixels.chunks_exact(4).any(|p| p[0] < 100));
+        assert!(pixels.chunks_exact(4).all(|p| p[0] == p[1] && p[1] == p[2]));
+        assert_eq!(unsafe { native.GetTextAntialiasMode() }, initial_mode);
+        assert_eq!(before, render(&mut target, "保存 Save", &body));
+    }
 
     #[cfg(feature = "rust-text-proof")]
     #[test]

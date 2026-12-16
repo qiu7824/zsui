@@ -30,6 +30,9 @@ struct ViewMetadata {
     selection_border: Option<ThemeColorToken>,
     #[cfg(feature = "button")]
     button_face: ButtonFace,
+    // Only text buttons with an icon source need a retained label advance.
+    #[cfg(all(feature = "button", feature = "static-icons"))]
+    button_label_width: i32,
     #[cfg(feature = "button")]
     pressed_scale: Option<u16>,
     max_width: Option<Dp>,
@@ -53,6 +56,8 @@ impl ViewMetadata {
         selection_border: None,
         #[cfg(feature = "button")]
         button_face: ButtonFace::Label,
+        #[cfg(all(feature = "button", feature = "static-icons"))]
+        button_label_width: 0,
         #[cfg(feature = "button")]
         pressed_scale: None,
         max_width: None,
@@ -212,7 +217,8 @@ impl<Msg> ViewNode<Msg> {
             _ => false,
         }
     }
-    /// Sets artwork size while preserving the element's layout and hit slot.
+    /// Sets artwork size. Icon-only buttons keep their hit slot, while a
+    /// leading icon participates in the button's natural content size.
     pub fn glyph_size(mut self, size: Dp) -> Self {
         let mut style = self
             .metadata()
@@ -248,11 +254,30 @@ impl<Msg> ViewNode<Msg> {
     }
     #[cfg(feature = "button")]
     fn button_art_size_px(&self, dpi: Dpi) -> i32 {
+        let platform = self.resolved_platform_style();
         self.effective_appearance()
             .and_then(|style| style.icon_size)
             .map(|size| Dp::new(size.dip()))
             .unwrap_or_else(|| {
-                ZsToolbarMetrics::for_platform(self.resolved_platform_style()).icon_size
+                #[cfg(feature = "icon")]
+                if let Some(role) = self.icon_role {
+                    return role.logical_size(platform);
+                }
+                let profile =
+                    crate::platform_component_profile::PlatformButtonProfile::for_platform(
+                        platform,
+                    );
+                match self.kind {
+                    ViewNodeKind::Button {
+                        presentation: ZsButtonPresentation::Toolbar { .. },
+                        ..
+                    } => ZsToolbarMetrics::for_platform(platform).icon_size,
+                    ViewNodeKind::Button {
+                        presentation: ZsButtonPresentation::Icon { .. },
+                        ..
+                    } => profile.icon_only_size,
+                    _ => profile.leading_icon_size,
+                }
             })
             .to_px(dpi)
             .round_i32()
@@ -282,10 +307,25 @@ impl<Msg> ViewNode<Msg> {
     }
 
     #[cfg(feature = "button")]
-    fn button_label_gap_px(&self, dpi: Dpi) -> i32 {
+    fn button_label_gap_px(&self, label: &str, dpi: Dpi) -> i32 {
+        if label.is_empty() {
+            return 0;
+        }
         self.resolved_gap()
             .unwrap_or_else(|| {
-                ZsToolbarMetrics::for_platform(self.resolved_platform_style()).content_gap
+                let platform = self.resolved_platform_style();
+                if matches!(
+                    self.kind,
+                    ViewNodeKind::Button {
+                        presentation: ZsButtonPresentation::Toolbar { .. },
+                        ..
+                    }
+                ) {
+                    ZsToolbarMetrics::for_platform(platform).content_gap
+                } else {
+                    crate::platform_component_profile::PlatformButtonProfile::for_platform(platform)
+                        .leading_icon_gap
+                }
             })
             .to_px(dpi)
             .round_i32()
@@ -304,7 +344,9 @@ impl<Msg> ViewNode<Msg> {
             )
         } else {
             let mut style = SemanticTextStyle::for_role(TextRole::Button);
-            style.horizontal_align = crate::HorizontalAlign::Center;
+            if self.button_leading_icon().is_none() {
+                style.horizontal_align = crate::HorizontalAlign::Center;
+            }
             style
         };
         if !enabled {
@@ -314,6 +356,38 @@ impl<Msg> ViewNode<Msg> {
         }
         style
     }
+
+    // Use the same measurement as intrinsic layout. Retain just one scalar
+    // in the existing icon metadata, including on a root or stretched button.
+    #[cfg(all(feature = "button", feature = "static-icons"))]
+    fn layout_button_label(&mut self, cx: &ViewLayoutCx) {
+        let ViewNodeKind::Button {
+            label,
+            presentation,
+            enabled,
+            ..
+        } = &self.kind
+        else {
+            return;
+        };
+        if !matches!(
+            presentation,
+            ZsButtonPresentation::Standard | ZsButtonPresentation::Primary
+        ) || self.has_button_content()
+            || self.metadata().icon_source.is_none()
+        {
+            return;
+        }
+        let width = measured_text_natural_width_px(
+            label,
+            self.button_label_style(*presentation, *enabled),
+            cx.dpi,
+            cx.typography_scale(),
+            &cx.text_measurements.with_font(self.effective_font()),
+        );
+        self.metadata_mut().button_label_width = width;
+    }
+
     #[cfg(feature = "button")]
     fn paint_button_icon(
         &self,
@@ -363,10 +437,40 @@ impl<Msg> ViewNode<Msg> {
         if let Some(icon) = self.button_leading_icon() {
             let side = self
                 .button_art_size_px(cx.dpi)
-                .min(content.width.min(content.height).max(1));
+                .min(content.width.min(content.height).max(0));
+            let offset = side
+                .saturating_add(self.button_label_gap_px(label, cx.dpi))
+                .min(content.width);
+            #[cfg(feature = "static-icons")]
+            if matches!(
+                self.kind,
+                ViewNodeKind::Button {
+                    presentation: ZsButtonPresentation::Standard | ZsButtonPresentation::Primary,
+                    ..
+                }
+            ) {
+                let group_width = offset
+                    .saturating_add(self.metadata().button_label_width)
+                    .min(content.width);
+                content.x = content.x.saturating_add((content.width - group_width) / 2);
+                content.width = group_width;
+            }
+            let slack = (content.height - side).max(0);
+            let offset_y = if label.is_empty() {
+                slack / 2
+            } else {
+                let profile =
+                    crate::platform_component_profile::PlatformButtonProfile::for_platform(
+                        self.resolved_platform_style(),
+                    );
+                // Round once at the final physical position. Large artwork
+                // must never cross even an asymmetric content inset.
+                let adjustment = profile.leading_icon_offset_y.to_px(cx.dpi).0;
+                ((slack as f32 * 0.5 + adjustment).round() as i32).clamp(0, slack)
+            };
             let icon_bounds = Rect {
                 x: content.x,
-                y: content.y + (content.height - side) / 2,
+                y: content.y.saturating_add(offset_y),
                 width: side,
                 height: side,
             };
@@ -378,10 +482,11 @@ impl<Msg> ViewNode<Msg> {
                 )
                 .with_color(style.color),
             ));
-            let gap = self.button_label_gap_px(cx.dpi);
-            let offset = side.saturating_add(gap).min(content.width);
-            content.x += offset;
+            content.x = content.x.saturating_add(offset);
             content.width -= offset;
+            if label.is_empty() {
+                return;
+            }
         }
         cx.draw(NativeDrawCommand::Text(NativeDrawTextCommand::new(
             label, content, style,

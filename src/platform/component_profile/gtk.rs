@@ -164,6 +164,10 @@ pub(super) const fn profile() -> PlatformComponentProfile {
         button: PlatformButtonProfile {
             fill: ColorRole::SurfaceRaised,
             stroke: Some(ColorRole::Border),
+            leading_icon_size: Dp::new(16.0),
+            leading_icon_gap: Dp::new(6.0),
+            leading_icon_offset_y: Dp::new(0.0),
+            icon_only_size: Dp::new(16.0),
             navigation_item: PlatformNavigationItemProfile {
                 // Adwaita navigation sidebars use a neutral selected row;
                 // accent remains reserved for actionable controls.

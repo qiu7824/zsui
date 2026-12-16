@@ -3923,6 +3923,8 @@ impl<Msg: Clone> ViewNode<Msg> {
     fn layout_uncached(&mut self, cx: &mut ViewLayoutCx) -> LayoutOutput {
         #[cfg(feature = "resize")]
         self.normalize_resize_constraints();
+        #[cfg(all(feature = "button", feature = "static-icons"))]
+        self.layout_button_label(cx);
 
         #[cfg(feature = "menu-flyout")]
         if matches!(self.kind, ViewNodeKind::MenuFlyout { .. }) {

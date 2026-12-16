@@ -479,12 +479,13 @@ pub fn icon<Message>(icon: Icon) -> Element<Message> {
 
 #[cfg(feature = "icon")]
 impl<Message> Element<Message> {
-    /// Selects the platform's semantic standalone icon size.
+    /// Selects the platform's semantic size for an icon or button artwork.
     pub fn icon_size(mut self, size: IconSize) -> Self {
         self.inner = self.inner.icon_size(size);
         self
     }
-    /// Selects a semantic glyph role independently of its enclosing layout slot.
+    /// Selects a semantic role for standalone icons or button artwork.
+    /// An explicit glyph size takes precedence over the role.
     pub fn icon_role(mut self, role: IconRole) -> Self {
         self.inner = self.inner.icon_role(role);
         self

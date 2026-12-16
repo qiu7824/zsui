@@ -3044,7 +3044,17 @@ fn font_weight(weight: TextWeight) -> i32 {
     }
 }
 
-fn font_quality(_style: &TextStyle) -> u32 {
+fn font_quality(style: &TextStyle) -> u32 {
+    if style.semantic_role == Some(crate::TextRole::Icon)
+        || style
+            .font_family
+            .eq_ignore_ascii_case(WINDOWS_FLUENT_ICON_FONT_FAMILY)
+        || style
+            .font_family
+            .eq_ignore_ascii_case(WINDOWS_MDL2_ICON_FONT_FAMILY)
+    {
+        return u32::from(windows_sys::Win32::Graphics::Gdi::ANTIALIASED_QUALITY);
+    }
     // Match the system Win32 text path used by Windows settings surfaces.
     // ClearType is also the only GDI quality mode that preserves the
     // expected weight and spacing for CJK fallback glyphs at UI sizes.
@@ -3676,13 +3686,17 @@ mod tests {
     }
 
     #[test]
-    fn gdi_text_and_icon_fonts_use_system_cleartype() {
+    fn gdi_icon_fonts_use_grayscale_without_changing_body_text_quality() {
+        let grayscale = u32::from(windows_sys::Win32::Graphics::Gdi::ANTIALIASED_QUALITY);
         let mut value = style();
         assert_eq!(font_quality(&value), CLEARTYPE_QUALITY);
         value.font_family = WINDOWS_FLUENT_ICON_FONT_FAMILY.to_string();
-        assert_eq!(font_quality(&value), CLEARTYPE_QUALITY);
+        assert_eq!(font_quality(&value), grayscale);
         value.font_family = WINDOWS_MDL2_ICON_FONT_FAMILY.to_string();
-        assert_eq!(font_quality(&value), CLEARTYPE_QUALITY);
+        assert_eq!(font_quality(&value), grayscale);
+        let mut semantic = style();
+        semantic.semantic_role = Some(crate::TextRole::Icon);
+        assert_eq!(font_quality(&semantic), grayscale);
     }
 
     #[test]

@@ -164,6 +164,10 @@ pub(super) const fn profile() -> PlatformComponentProfile {
         button: PlatformButtonProfile {
             fill: ColorRole::Control,
             stroke: None,
+            leading_icon_size: Dp::new(16.0),
+            leading_icon_gap: Dp::new(6.0),
+            leading_icon_offset_y: Dp::new(0.0),
+            icon_only_size: Dp::new(16.0),
             navigation_item: PlatformNavigationItemProfile {
                 composition: PlatformNavigationItemComposition::AppKitSourceListRow,
                 metrics: ZsNavigationItemMetrics {
