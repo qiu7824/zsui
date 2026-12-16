@@ -42,6 +42,42 @@ pub fn grid<M>(
     ))
 }
 
+/// Fits equal-width columns to the container's current inner width. Children
+/// flow in declaration order and each row is as tall as its tallest child.
+/// The requested width is a wrapping threshold. A single column may shrink
+/// further, subject to child minimums. Resizing preserves child identity.
+#[cfg(feature = "grid")]
+pub fn responsive_grid<M>(
+    min_column_width: Dp,
+    children: impl IntoIterator<Item = Element<M>>,
+) -> Element<M> {
+    Element::from_raw(crate::responsive_grid(
+        min_column_width.into(),
+        children.into_iter().map(Element::into_raw),
+    ))
+}
+
+#[cfg(feature = "grid")]
+impl<M> Element<M> {
+    /// Limits a responsive grid to at least one and at most `count` columns.
+    pub fn max_columns(mut self, count: usize) -> Self {
+        self.inner = self.inner.max_columns(count);
+        self
+    }
+
+    /// Overrides horizontal spacing between grid cells.
+    pub fn column_gap(mut self, gap: Dp) -> Self {
+        self.inner = self.inner.column_gap(gap.into());
+        self
+    }
+
+    /// Overrides vertical spacing between grid cells.
+    pub fn row_gap(mut self, gap: Dp) -> Self {
+        self.inner = self.inner.row_gap(gap.into());
+        self
+    }
+}
+
 /// An immutable decoded image. Cloning shares the pixel storage.
 #[cfg(feature = "image-preview")]
 #[derive(Clone)]
@@ -49,6 +85,37 @@ pub struct ImageFrame(crate::ZsImageFrame);
 
 #[cfg(feature = "image-preview")]
 impl ImageFrame {
+    /// Fits a PNG into positive physical-pixel bounds while preserving its
+    /// aspect ratio. Smaller images are never enlarged. The byte limit guards
+    /// the original RGBA dimensions even when the retained image is smaller.
+    pub fn from_png_sized(
+        id: u64,
+        bytes: &[u8],
+        max_width: u32,
+        max_height: u32,
+        max_decoded_bytes: usize,
+    ) -> Result<Self, super::Error> {
+        crate::ZsImageFrame::from_png_sized(
+            crate::ZsImageFrameId::new(id),
+            bytes,
+            max_width,
+            max_height,
+            max_decoded_bytes,
+        )
+        .map(Self)
+        .map_err(super::Error)
+    }
+
+    /// Width of the decoded frame in physical pixels.
+    pub fn width(&self) -> u32 {
+        self.0.width()
+    }
+
+    /// Height of the decoded frame in physical pixels.
+    pub fn height(&self) -> u32 {
+        self.0.height()
+    }
+
     /// Decodes a PNG within the given RGBA byte budget; the ID identifies this frame.
     pub fn from_png(id: u64, bytes: &[u8], max_decoded_bytes: usize) -> Result<Self, super::Error> {
         crate::image_preview::decode_png_frame(

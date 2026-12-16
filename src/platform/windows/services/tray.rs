@@ -30,6 +30,7 @@ struct WindowsWin32StatusItemCallbackTarget {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum WindowsWin32StatusItemCallbackDispatch {
     Ignored,
+    ShowOwner,
     Menu(NativeStatusMenuCommandResult),
     Failed(String),
 }
@@ -485,6 +486,12 @@ fn dispatch_windows_win32_status_item_callback(
 ) -> Option<WindowsWin32StatusItemCallbackDispatch> {
     let target =
         windows_win32_status_item_callback_target(owner, callback_message, wparam, lparam)?;
+    if target.event_message == WM_LBUTTONUP {
+        // ShowWindow can synchronously re-enter the window procedure. The
+        // callback lookup has already released the status-item route lock.
+        show_windows_win32_window(owner);
+        return Some(WindowsWin32StatusItemCallbackDispatch::ShowOwner);
+    }
     if !matches!(target.event_message, WM_RBUTTONUP | WM_CONTEXTMENU) {
         return Some(WindowsWin32StatusItemCallbackDispatch::Ignored);
     }

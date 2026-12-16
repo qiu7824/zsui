@@ -127,6 +127,17 @@ does not depend on the lifetime of an Explorer HWND.
 Desktop windows must be undecorated and cannot be always-on-top. Normal application
 windows retain their existing activation and stacking behavior.
 
+## Windows tray activation and close requests
+
+Releasing the left mouse button over a registered tray icon shows its owner,
+restores a minimized owner and requests foreground activation. Desktop-layer
+owners keep their existing stacking policy. Right-click opens the tray menu.
+In a multiwindow run the first window owns the application's tray icons.
+
+A handled close request that leaves the window open contributes one request
+and one veto to the input report. An approved or unhandled close contributes
+one request and zero vetoes.
+
 ## Native menus
 
 `UpdateContext::shell_menu` queues a `ShellMenuSpec` and delivers a typed

@@ -366,7 +366,7 @@ impl<Msg: Clone> ViewNode<Msg> {
                 .iter()
                 .any(|c| c.is_stateless_button_path(target)),
             #[cfg(feature = "grid")]
-            ViewNodeKind::Grid { .. } => self
+            ViewNodeKind::Grid { .. } | ViewNodeKind::ResponsiveGrid { .. } => self
                 .children
                 .iter()
                 .any(|c| c.is_stateless_button_path(target)),

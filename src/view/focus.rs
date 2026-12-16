@@ -724,18 +724,25 @@ where
     fn apply_messages(&mut self, messages: Vec<Msg>) -> LiveViewUpdate {
         let message_count = messages.len();
         let mut app_cx = AppCx::with_allowance(std::mem::take(&mut self.dispatch_allowance));
+        let mut rebuild = false;
         for message in messages {
+            app_cx.skip_rebuild = false;
             (self.update_fn)(&mut self.state, message, &mut app_cx);
+            rebuild |= !app_cx.skip_rebuild;
         }
         self.queue_rejections = self
             .queue_rejections
             .saturating_add(app_cx.rejected_count());
-        self.invalidated_subtrees
-            .extend(app_cx.invalidated_subtrees.iter().copied());
-        self.rebuild_and_layout();
-        self.revision = self.revision.saturating_add(1);
+        rebuild |= !app_cx.invalidated_subtrees.is_empty();
+        self.work = ViewWorkStats::default();
+        if rebuild {
+            self.invalidated_subtrees
+                .append(&mut app_cx.invalidated_subtrees);
+            self.rebuild_and_layout();
+            self.revision = self.revision.saturating_add(1);
+        }
         LiveViewUpdate {
-            redraw: !self.suspended,
+            redraw: rebuild && !self.suspended,
             work: self.work,
             #[cfg(feature = "windows-shell")]
             drop_response: app_cx.drop_response(),
@@ -913,32 +920,53 @@ where
         let mut event_cx = ViewEventCx::new();
         self.view.event(&mut event_cx, event);
         let messages = event_cx.into_messages();
-        if messages.is_empty() {
-            let retained_geometry_changed = match event {
-                #[cfg(feature = "label")]
-                ViewEvent::Click { widget } => self.view.widget_navigation_open(*widget).is_some(),
-                #[cfg(feature = "scroll")]
-                ViewEvent::ScrollBy { .. } | ViewEvent::ScrollToRatio { .. } => true,
-                #[cfg(feature = "virtual-list")]
-                ViewEvent::ItemsRepeaterScrollToRatio { .. } => true,
-                #[cfg(feature = "tabs")]
-                ViewEvent::TabSelected { .. } => true,
-                _ => false,
-            };
-            if retained_geometry_changed {
-                // Framework-owned scrolling and uncontrolled tab selection can
-                // change child geometry without emitting an application message.
-                self.layout_current_view();
+        let mut update = if messages.is_empty() {
+            LiveViewUpdate::default()
+        } else {
+            let update = self.apply_messages(messages);
+            if update.redraw {
+                return update;
             }
-            self.revision = self.revision.saturating_add(1);
-            return LiveViewUpdate {
-                redraw: true,
-                revision: self.revision,
-                ..LiveViewUpdate::default()
-            };
+            // Pure notifications have no retained visual state of their own.
+            match event {
+                #[cfg(feature = "button")]
+                ViewEvent::Click { widget } if self.view.is_stateless_button_path(*widget) => {
+                    return update
+                }
+                #[cfg(feature = "canvas")]
+                ViewEvent::CanvasPointer { .. } | ViewEvent::CanvasHover { .. } => return update,
+                #[cfg(feature = "native-window-events")]
+                ViewEvent::NativeWindow { .. } => return update,
+                #[cfg(feature = "window-chrome")]
+                ViewEvent::WindowStateChanged { .. } => return update,
+                #[cfg(feature = "shortcuts")]
+                ViewEvent::Shortcut { .. } => return update,
+                _ => {}
+            }
+            update
+        };
+        // Retained controls can mutate before update, even when the application
+        // skips rebuilding (for example, a scroll notification used for logging).
+        let retained_geometry_changed = match event {
+            #[cfg(feature = "label")]
+            ViewEvent::Click { widget } => self.view.widget_navigation_open(*widget).is_some(),
+            #[cfg(feature = "scroll")]
+            ViewEvent::ScrollBy { .. } | ViewEvent::ScrollToRatio { .. } => true,
+            #[cfg(feature = "virtual-list")]
+            ViewEvent::ItemsRepeaterScrollToRatio { .. } => true,
+            #[cfg(feature = "tabs")]
+            ViewEvent::TabSelected { .. } => true,
+            _ => false,
+        };
+        if retained_geometry_changed {
+            self.work = ViewWorkStats::default();
+            self.layout_current_view();
+            update.work = self.work;
         }
-
-        self.apply_messages(messages)
+        self.revision = self.revision.saturating_add(1);
+        update.redraw = true;
+        update.revision = self.revision;
+        update
     }
 
     fn dispatch_app_command(&mut self, command: &Command) -> LiveViewUpdate {

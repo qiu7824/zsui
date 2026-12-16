@@ -511,6 +511,32 @@ fn split_child_bounds<Msg>(
             ]
         }
         #[cfg(feature = "grid")]
+        ViewNodeKind::ResponsiveGrid { .. } => {
+            let mut output = Vec::with_capacity(child_count);
+            responsive_grid_rows(
+                bounds.width,
+                kind,
+                children,
+                gap,
+                dpi,
+                typography_scale,
+                text_measurements,
+                HeightMeasurement::Minimum,
+                |child, mut cell| {
+                    cell.x = bounds.x.saturating_add(cell.x);
+                    cell.y = bounds.y.saturating_add(cell.y);
+                    output.push(constrained_child_bounds(
+                        cell,
+                        child,
+                        dpi,
+                        typography_scale,
+                        text_measurements,
+                    ));
+                },
+            );
+            output
+        }
+        #[cfg(feature = "grid")]
         ViewNodeKind::Grid {
             columns,
             rows,
@@ -535,6 +561,82 @@ fn split_child_bounds<Msg>(
         ),
         _ => vec![bounds; child_count],
     }
+}
+
+/// Measurement and placement must agree on the same pixel boundaries. Keep
+/// the child tree intact across resizes so focus, scroll and IDs survive.
+#[cfg(feature = "grid")]
+fn responsive_grid_rows<Msg>(
+    width: i32,
+    kind: &ViewNodeKind<Msg>,
+    children: &[ViewNode<Msg>],
+    gap: i32,
+    dpi: Dpi,
+    scale: f32,
+    text: &ViewTextMeasurements,
+    measurement: HeightMeasurement,
+    mut place: impl FnMut(&ViewNode<Msg>, Rect),
+) -> i32 {
+    let ViewNodeKind::ResponsiveGrid {
+        min_column_width,
+        max_columns,
+        column_gap,
+        row_gap,
+    } = kind
+    else {
+        unreachable!()
+    };
+    if children.is_empty() {
+        return 0;
+    }
+    let px = |value: Dp| value.to_px(dpi).round_i32().max(0);
+    let horizontal = column_gap.map(px).unwrap_or(gap);
+    let vertical = row_gap.map(px).unwrap_or(gap);
+    let minimum = children
+        .iter()
+        .map(|child| intrinsic_min_width_px(child, dpi, scale, text))
+        .max()
+        .unwrap_or(0);
+    let width = width.max(minimum).max(0);
+    let threshold = px(*min_column_width).max(minimum).max(1);
+    let fit =
+        (i64::from(width) + i64::from(horizontal)) / (i64::from(threshold) + i64::from(horizontal));
+    let count = (fit as usize).min(*max_columns).min(children.len()).max(1);
+    let columns = count as i32;
+    let remaining = width - horizontal * (columns - 1);
+    let cell_width = |i: usize| remaining / columns + i32::from((i as i32) < remaining % columns);
+    let mut height = 0i32;
+    for (index, row) in children.chunks(count).enumerate() {
+        if index > 0 {
+            height = height.saturating_add(vertical);
+        }
+        let row_height = row
+            .iter()
+            .enumerate()
+            .map(|(i, child)| {
+                let actual_width =
+                    constrained_child_axis_length(cell_width(i), child, dpi, false, scale, text, 0);
+                measured_height_px(child, actual_width, dpi, scale, text, measurement)
+            })
+            .max()
+            .unwrap_or(0);
+        let mut x = 0i32;
+        for (i, child) in row.iter().enumerate() {
+            let width = cell_width(i);
+            place(
+                child,
+                Rect {
+                    x,
+                    y: height,
+                    width,
+                    height: row_height,
+                },
+            );
+            x = x.saturating_add(width).saturating_add(horizontal);
+        }
+        height = height.saturating_add(row_height);
+    }
+    height
 }
 
 #[cfg(feature = "grid")]
@@ -1560,7 +1662,7 @@ fn owns_cross_axis<Msg>(node: &ViewNode<Msg>) -> bool {
     match &node.kind {
         ViewNodeKind::Stack { .. } => true,
         #[cfg(feature = "grid")]
-        ViewNodeKind::Grid { .. } => true,
+        ViewNodeKind::Grid { .. } | ViewNodeKind::ResponsiveGrid { .. } => true,
         #[cfg(feature = "tabs")]
         ViewNodeKind::Tabs { .. } => true,
         #[cfg(feature = "list")]
@@ -1717,20 +1819,11 @@ fn intrinsic_width_uncached<Msg>(
         #[cfg(feature = "button")]
         ViewNodeKind::Button {
             label,
-            presentation: ZsButtonPresentation::Standard | ZsButtonPresentation::Primary,
+            presentation,
             enabled,
             ..
-        } if !node.has_button_content() => {
-            let mut style = SemanticTextStyle::body();
-            style.role = TextRole::Button;
-            style.color = if *enabled {
-                ColorRole::PrimaryText
-            } else {
-                ColorRole::DisabledText
-            };
-            style.horizontal_align = crate::HorizontalAlign::Center;
-            // A native button keeps its full label width as a hard minimum in
-            // both modes; only standalone ellipsizable labels may shrink.
+        } if !node.has_button_content() && presentation.has_visible_label() => {
+            let style = node.button_label_style(*presentation, *enabled);
             let label_width = measured_text_natural_width_px(
                 label,
                 style,
@@ -1738,53 +1831,13 @@ fn intrinsic_width_uncached<Msg>(
                 typography_scale,
                 text_measurements,
             );
-            let native_padding = if node.resolved_padding().is_some() {
-                0
+            if node.button_leading_icon().is_some() {
+                label_width
+                    .saturating_add(node.button_art_size_px(dpi))
+                    .saturating_add(node.button_label_gap_px(dpi))
             } else {
-                let metrics =
-                    crate::ZsBaseControlMetrics::for_platform(node.resolved_platform_style());
-                metrics
-                    .button_padding_left
-                    .to_px(dpi)
-                    .round_i32()
-                    .max(0)
-                    .saturating_add(metrics.button_padding_right.to_px(dpi).round_i32().max(0))
-            };
-            let icon_width = if node.button_leading_icon().is_some() {
-                let gap = ZsToolbarMetrics::for_platform(node.resolved_platform_style())
-                    .content_gap
-                    .to_px(dpi)
-                    .round_i32()
-                    .max(0);
-                node.button_art_size_px(dpi).saturating_add(gap)
-            } else {
-                0
-            };
-            label_width
-                .saturating_add(native_padding)
-                .saturating_add(icon_width)
-        }
-        #[cfg(feature = "button")]
-        ViewNodeKind::Button {
-            label,
-            presentation:
-                ZsButtonPresentation::Toolbar {
-                    show_label: true, ..
-                },
-            ..
-        } => {
-            let platform = node.resolved_platform_style();
-            let base = crate::ZsBaseControlMetrics::for_platform(platform);
-            let metrics = ZsToolbarMetrics::for_platform(platform);
-            native_label_width_px(label, metrics.label_role, text_measurements)
-                .saturating_add(node.button_art_size_px(dpi))
-                .saturating_add(metrics.content_gap.to_px(dpi).round_i32())
-                .saturating_add(
-                    base.button_padding_left
-                        .to_px(dpi)
-                        .round_i32()
-                        .saturating_mul(2),
-                )
+                label_width
+            }
         }
         #[cfg(feature = "checkbox")]
         ViewNodeKind::Checkbox { label, .. } => {
@@ -2071,6 +2124,28 @@ fn unbounded_height_px<Msg>(
     }
 
     let content = match &node.kind {
+        #[cfg(feature = "button")]
+        ViewNodeKind::Button {
+            label,
+            presentation,
+            enabled,
+            ..
+        } if !node.has_button_content() && presentation.has_visible_label() => {
+            let style = node.button_label_style(*presentation, *enabled);
+            let height = measured_text_min_height_px(
+                label,
+                style,
+                0,
+                dpi,
+                typography_scale,
+                text_measurements,
+            );
+            if node.button_leading_icon().is_some() {
+                height.max(node.button_art_size_px(dpi))
+            } else {
+                height
+            }
+        }
         #[cfg(feature = "label")]
         ViewNodeKind::Text { text, style } => measured_text_min_height_px(
             text,
@@ -2140,6 +2215,18 @@ fn unbounded_height_px<Msg>(
             typography_scale,
             text_measurements,
             measurement,
+        ),
+        #[cfg(feature = "grid")]
+        ViewNodeKind::ResponsiveGrid { .. } => responsive_grid_rows(
+            content_width,
+            &node.kind,
+            &node.children,
+            gap,
+            dpi,
+            typography_scale,
+            text_measurements,
+            measurement,
+            |_, _| {},
         ),
         #[cfg(feature = "grid")]
         ViewNodeKind::Grid {
@@ -2344,7 +2431,7 @@ fn measured_text_min_width_px(
     )
 }
 
-#[cfg(feature = "label")]
+#[cfg(any(feature = "button", feature = "label"))]
 fn measured_text_min_height_px(
     text: &str,
     style: SemanticTextStyle,
@@ -2462,12 +2549,7 @@ fn estimated_wrapping_segment_units(line: &str) -> i32 {
 
 // Until the host has measured this label, the control builder supplies its
 // platform-specific estimated minimum. Paint and intrinsic layout share the role.
-#[cfg(any(
-    feature = "button",
-    feature = "checkbox",
-    feature = "radio",
-    feature = "toggle-button"
-))]
+#[cfg(any(feature = "checkbox", feature = "radio", feature = "toggle-button"))]
 fn native_label_width_px(
     label: &str,
     role: crate::TextRole,
@@ -2514,26 +2596,9 @@ fn tab_layout_bounds(bounds: Rect, padding: Option<[Dp; 4]>, dpi: Dpi) -> Rect {
     inset_bounds(bounds, padding, dpi)
 }
 
-#[cfg(any(feature = "label", feature = "button", feature = "textbox"))]
+#[cfg(any(feature = "label", feature = "textbox"))]
 fn padded_bounds(bounds: Rect, padding: Option<[Dp; 4]>, dpi: Dpi) -> Rect {
     inset_bounds(bounds, padding, dpi)
-}
-
-#[cfg(feature = "button")]
-fn button_content_bounds(bounds: Rect, padding: Option<[Dp; 4]>, dpi: Dpi) -> Rect {
-    if padding.is_some() {
-        return padded_bounds(bounds, padding, dpi);
-    }
-    let metrics =
-        crate::ZsBaseControlMetrics::for_platform(crate::ZsBaseControlPlatformStyle::current());
-    side_inset_bounds(
-        bounds,
-        metrics.button_padding_left,
-        metrics.button_padding_top,
-        metrics.button_padding_right,
-        metrics.button_padding_bottom,
-        dpi,
-    )
 }
 
 #[cfg(feature = "textbox")]

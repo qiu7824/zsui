@@ -834,6 +834,49 @@ mod tests {
         assert!(error.ends_with("… [truncated]"));
     }
 
+    #[cfg(feature = "label")]
+    #[test]
+    fn close_veto_is_aggregated_once_per_request() {
+        let _guard = view_input_route_test_lock();
+        let windows =
+            create_owned_windows_for_specs(&[WindowSpec::new("Close accounting").visible(false)])
+                .unwrap();
+        let hwnd = windows[0].main();
+        let builder = crate::native_window("Close").stateful_view_with_app_commands(
+            0,
+            |_| crate::text::<()>("Document"),
+            |count, (), cx| {
+                *count += 1;
+                if *count == 3 {
+                    cx.quit();
+                }
+            },
+            |_| Some(()),
+        );
+        let route = WindowsWin32ViewInputRoute::from_live_view(
+            builder.native_live_view_runtime().unwrap().clone(),
+        )
+        .window_close_request_command(Some(Command::custom("close")));
+        assert!(set_windows_win32_window_view_input_route(hwnd, route));
+        for request in 1..=3 {
+            let single = dispatch_windows_win32_window_close_requested(hwnd).unwrap();
+            assert_eq!(single.window_close_request_count, 1);
+            assert_eq!(single.window_close_veto_count, usize::from(request < 3));
+            assert_eq!(single.quit_requested, request == 3);
+            let total = windows_win32_window_view_input_report(hwnd).unwrap();
+            assert_eq!(total.window_close_request_count, request);
+            assert_eq!(total.window_close_veto_count, request.min(2));
+            assert_eq!(
+                total
+                    .events
+                    .iter()
+                    .filter(|event| event.as_str() == "win32_window_close_vetoed")
+                    .count(),
+                request.min(2)
+            );
+        }
+    }
+
     #[cfg(all(feature = "button", feature = "label"))]
     #[test]
     fn window_menu_command_updates_typed_live_view_and_repaints() {
@@ -4387,8 +4430,15 @@ mod tests {
 
     #[test]
     fn status_item_callback_route_matches_owner_message_and_tray_id() {
-        clear_windows_win32_status_item_routes();
-        let owner = 0x7a11isize as HWND;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            IsIconic, IsWindowVisible, SW_SHOWMINNOACTIVE,
+        };
+        let _guard = view_input_route_test_lock();
+        let windows = create_owned_windows_for_specs(&[WindowSpec::new("Tray activation")
+            .size(160, 80)
+            .visible(false)])
+        .unwrap();
+        let owner = windows[0].main();
         let menu = MenuSpec::new().item("Open", Command::ShowMainWindow);
         set_windows_win32_status_item_route(WindowsWin32StatusItemRouteRecord {
             owner: owner as isize,
@@ -4419,6 +4469,7 @@ mod tests {
             WM_RBUTTONUP as LPARAM,
         )
         .is_none());
+        assert_eq!(unsafe { IsWindowVisible(owner) }, 0);
         assert_eq!(
             dispatch_windows_win32_status_item_callback(
                 owner,
@@ -4426,8 +4477,32 @@ mod tests {
                 41,
                 WM_LBUTTONUP as LPARAM,
             ),
+            Some(WindowsWin32StatusItemCallbackDispatch::ShowOwner)
+        );
+        assert_ne!(unsafe { IsWindowVisible(owner) }, 0);
+        unsafe {
+            ShowWindow(owner, SW_SHOWMINNOACTIVE);
+        }
+        assert_ne!(unsafe { IsIconic(owner) }, 0);
+        assert_eq!(
+            dispatch_windows_win32_status_item_callback(
+                owner,
+                ZSUI_WIN32_TRAY_CALLBACK_MESSAGE,
+                41,
+                WM_LBUTTONDOWN as LPARAM,
+            ),
             Some(WindowsWin32StatusItemCallbackDispatch::Ignored)
         );
+        assert_ne!(unsafe { IsIconic(owner) }, 0);
+        unsafe {
+            SendMessageW(
+                owner,
+                ZSUI_WIN32_TRAY_CALLBACK_MESSAGE,
+                41,
+                WM_LBUTTONUP as LPARAM,
+            );
+        }
+        assert_eq!(unsafe { IsIconic(owner) }, 0);
 
         clear_windows_win32_status_item_routes_for_owner(owner);
         assert!(windows_win32_status_item_callback_target(

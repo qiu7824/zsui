@@ -1359,6 +1359,7 @@ impl<Msg> Default for ViewEventCx<Msg> {
 
 #[derive(Debug, Clone, Default)]
 pub struct AppCx {
+    skip_rebuild: bool,
     invalidated_subtrees: BTreeSet<WidgetId>,
     #[cfg(feature = "windows-shell")]
     drop_response: Option<crate::DropResponse>,
@@ -1376,6 +1377,13 @@ pub struct AppCx {
 }
 
 impl AppCx {
+    /// Keeps the current View when this message did not change its inputs.
+    /// Commands, effects and focus requests are still delivered. Any other
+    /// message requiring a rebuild or an explicit subtree invalidation wins.
+    pub fn skip_rebuild(&mut self) {
+        self.skip_rebuild = true;
+    }
+
     /// Invalidates a memoized subtree even if its application revision is unchanged.
     pub fn invalidate_subtree(&mut self, widget: WidgetId) {
         self.invalidated_subtrees.insert(widget);

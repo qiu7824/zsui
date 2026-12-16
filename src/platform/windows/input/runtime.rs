@@ -220,7 +220,11 @@ impl WindowsWin32ViewInputRoute {
 
     fn dispatch_window_close_requested(&mut self) -> WindowsWin32ViewInputDispatchReport {
         let report = self.shared_runtime.dispatch_window_close_requested();
-        self.adapt_shared_report(report, WindowsSharedInputKind::WindowClose)
+        let mut report = self.adapt_shared_report(report, WindowsSharedInputKind::WindowClose);
+        if report.window_close_veto_count > 0 {
+            report.push_trace("win32_window_close_vetoed".to_string());
+        }
+        report
     }
 
     #[cfg(feature = "window-chrome")]

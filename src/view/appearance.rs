@@ -7,6 +7,21 @@ enum ButtonFace {
     UnstyledContent,
 }
 
+#[cfg(feature = "button")]
+impl ZsButtonPresentation {
+    fn has_visible_label(self) -> bool {
+        matches!(
+            self,
+            Self::Standard
+                | Self::Primary
+                | Self::Toolbar {
+                    show_label: true,
+                    ..
+                }
+        )
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 struct ViewMetadata {
     #[cfg(feature = "list")]
@@ -106,7 +121,7 @@ impl<Msg> ViewNode<Msg> {
         match &self.kind {
             ViewNodeKind::Stack { .. } | ViewNodeKind::Spacer => {}
             #[cfg(feature = "grid")]
-            ViewNodeKind::Grid { .. } => {}
+            ViewNodeKind::Grid { .. } | ViewNodeKind::ResponsiveGrid { .. } => {}
             #[cfg(feature = "label")]
             ViewNodeKind::Text { .. } => {}
             #[cfg(feature = "icon")]
@@ -245,6 +260,17 @@ impl<Msg> ViewNode<Msg> {
     }
     #[cfg(feature = "button")]
     fn button_leading_icon(&self) -> Option<crate::ZsIcon> {
+        if let ViewNodeKind::Button {
+            presentation:
+                ZsButtonPresentation::Toolbar {
+                    icon,
+                    show_label: true,
+                },
+            ..
+        } = self.kind
+        {
+            return Some(icon);
+        }
         #[cfg(feature = "static-icons")]
         if let Some(source) = &self.metadata().icon_source {
             return Some(match source {
@@ -254,6 +280,74 @@ impl<Msg> ViewNode<Msg> {
         }
         None
     }
+
+    #[cfg(feature = "button")]
+    fn button_label_gap_px(&self, dpi: Dpi) -> i32 {
+        self.resolved_gap()
+            .unwrap_or_else(|| {
+                ZsToolbarMetrics::for_platform(self.resolved_platform_style()).content_gap
+            })
+            .to_px(dpi)
+            .round_i32()
+            .max(0)
+    }
+
+    #[cfg(feature = "button")]
+    fn button_label_style(
+        &self,
+        presentation: ZsButtonPresentation,
+        enabled: bool,
+    ) -> SemanticTextStyle {
+        let mut style = if matches!(presentation, ZsButtonPresentation::Toolbar { .. }) {
+            SemanticTextStyle::for_role(
+                ZsToolbarMetrics::for_platform(self.resolved_platform_style()).label_role,
+            )
+        } else {
+            let mut style = SemanticTextStyle::for_role(TextRole::Button);
+            style.horizontal_align = crate::HorizontalAlign::Center;
+            style
+        };
+        if !enabled {
+            style.color = ColorRole::DisabledText;
+        } else if presentation == ZsButtonPresentation::Primary {
+            style.color = ColorRole::AccentText;
+        }
+        style
+    }
+    #[cfg(feature = "button")]
+    fn paint_button_icon(
+        &self,
+        cx: &mut ViewPaintCx,
+        bounds: Rect,
+        icon: crate::ZsIcon,
+        enabled: bool,
+    ) {
+        let side = self
+            .button_art_size_px(cx.dpi)
+            .min(bounds.width.min(bounds.height).max(1));
+        cx.draw(NativeDrawCommand::Icon(
+            crate::NativeDrawIconCommand::new(
+                icon,
+                Rect {
+                    x: bounds
+                        .x
+                        .saturating_add(bounds.width.saturating_sub(side) / 2),
+                    y: bounds
+                        .y
+                        .saturating_add(bounds.height.saturating_sub(side) / 2),
+                    width: side,
+                    height: side,
+                },
+                crate::NativeIconColorMode::ThemeAware,
+            )
+            .with_color(if enabled {
+                ColorRole::PrimaryText
+            } else {
+                ColorRole::DisabledText
+            }),
+        ));
+    }
+
     #[cfg(feature = "button")]
     fn paint_button_label(
         &self,
@@ -265,7 +359,7 @@ impl<Msg> ViewNode<Msg> {
         if self.has_button_content() {
             return;
         }
-        let mut content = button_content_bounds(bounds, self.resolved_padding(), cx.dpi);
+        let mut content = inset_bounds(bounds, self.resolved_padding(), cx.dpi);
         if let Some(icon) = self.button_leading_icon() {
             let side = self
                 .button_art_size_px(cx.dpi)
@@ -284,11 +378,7 @@ impl<Msg> ViewNode<Msg> {
                 )
                 .with_color(style.color),
             ));
-            let gap = ZsToolbarMetrics::for_platform(self.resolved_platform_style())
-                .content_gap
-                .to_px(cx.dpi)
-                .round_i32()
-                .max(0);
+            let gap = self.button_label_gap_px(cx.dpi);
             let offset = side.saturating_add(gap).min(content.width);
             content.x += offset;
             content.width -= offset;
@@ -345,11 +435,34 @@ impl<Msg> ViewNode<Msg> {
             .map(|style| Arc::new(style.font.clone()))
     }
     fn resolved_padding(&self) -> Option<[Dp; 4]> {
-        self.style.resolved_padding().or_else(|| {
+        let padding = self.style.resolved_padding().or_else(|| {
             self.effective_appearance()
                 .and_then(|style| style.padding)
                 .map(|sides| sides.map(|side| Dp::new(side.dip())))
-        })
+        });
+        #[cfg(feature = "button")]
+        if padding.is_none() && self.metadata().button_face != ButtonFace::UnstyledContent {
+            if let ViewNodeKind::Button { presentation, .. } = self.kind {
+                let metrics =
+                    crate::ZsBaseControlMetrics::for_platform(self.resolved_platform_style());
+                let (top, bottom) = match presentation {
+                    ZsButtonPresentation::Standard | ZsButtonPresentation::Primary => {
+                        (metrics.button_padding_top, metrics.button_padding_bottom)
+                    }
+                    ZsButtonPresentation::Toolbar {
+                        show_label: true, ..
+                    } => (Dp::new(0.0), Dp::new(0.0)),
+                    _ => return None,
+                };
+                return Some([
+                    metrics.button_padding_left,
+                    top,
+                    metrics.button_padding_right,
+                    bottom,
+                ]);
+            }
+        }
+        padding
     }
     fn padding_extent_px(&self, dpi: Dpi, vertical: bool) -> i32 {
         let sides = self.resolved_padding().unwrap_or([Dp::new(0.0); 4]);

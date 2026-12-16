@@ -713,6 +713,13 @@ pub struct UpdateContext<'a> {
 }
 
 impl UpdateContext<'_> {
+    /// Keeps the existing UI when this message did not change view inputs.
+    /// Commands, effects, focus and retained control changes still take effect.
+    /// Explicit subtree invalidation or another changed message takes priority.
+    pub fn skip_rebuild(&mut self) {
+        self.inner.skip_rebuild();
+    }
+
     /// Requests rebuilding a memoized subtree despite an unchanged revision.
     pub fn invalidate_subtree(&mut self, widget: WidgetId) {
         self.inner.invalidate_subtree(widget.into());
@@ -1031,7 +1038,34 @@ impl WindowBuilder {
         RunnableWindow { inner: self.inner }
     }
 
+    /// Rebuilds after an update only when the selected view inputs change.
+    ///
+    /// Return a small comparable key covering everything read by `view`, such
+    /// as a revision or a tuple of visible values. It is sampled before and
+    /// after each message. Explicit subtree invalidations still take priority.
+    pub fn stateful_by<State, Message, Key: PartialEq>(
+        self,
+        state: State,
+        key: impl Fn(&State) -> Key + Send + 'static,
+        view: impl Fn(&State) -> Element<Message> + Send + 'static,
+        update: impl Fn(&mut State, Message, &mut UpdateContext<'_>) + Send + 'static,
+    ) -> RunnableWindow
+    where
+        State: Send + 'static,
+        Message: Clone + Send + 'static,
+    {
+        self.stateful(state, view, move |state, message, cx| {
+            let before = key(state);
+            update(state, message, cx);
+            if before == key(state) {
+                cx.skip_rebuild();
+            }
+        })
+    }
+
     /// Installs the shared typed `State`/`Message`/`view`/`update` loop.
+    /// Updates rebuild by default. Use [`UpdateContext::skip_rebuild`] for
+    /// individual no-ops or [`Self::stateful_by`] to compare visible inputs.
     pub fn stateful<State, Message, ViewFn, UpdateFn>(
         mut self,
         state: State,
@@ -1094,6 +1128,42 @@ mod tests {
     }
 
     struct State(u32);
+
+    #[test]
+    fn stateful_by_ignores_invisible_changes_and_refreshes_visible_ones() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        let builds = Arc::new(AtomicUsize::new(0));
+        let observed = builds.clone();
+        let id = WidgetId::new(51);
+        let runnable = window("Keyed state").stateful_by(
+            (0, 0),
+            |s| s.0,
+            move |s| {
+                observed.fetch_add(1, Ordering::Relaxed);
+                button(s.0.to_string()).id(id).on_click(())
+            },
+            |s, (), _| {
+                s.1 += 1;
+                s.0 = s.1 / 2;
+            },
+        );
+        let runtime = runnable.inner.native_live_view_runtime().unwrap();
+        let event = crate::ViewEvent::Click { widget: id.into() };
+        let unchanged = runtime.dispatch_event(&event);
+        assert_eq!(unchanged.message_count, 1);
+        assert!(!unchanged.redraw);
+        assert_eq!(unchanged.revision, 0);
+        assert_eq!(unchanged.work, crate::ViewWorkStats::default());
+        let changed = runtime.dispatch_event(&event);
+        assert!(changed.redraw);
+        assert_eq!(changed.revision, 1);
+        assert_eq!(builds.load(Ordering::Relaxed), 2);
+        assert!(runtime.refresh().redraw);
+        assert_eq!(builds.load(Ordering::Relaxed), 3);
+    }
 
     #[test]
     fn stable_pressable_has_one_action_and_no_platform_bezel() {

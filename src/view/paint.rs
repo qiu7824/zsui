@@ -3033,40 +3033,14 @@ impl<Msg: Clone> View<Msg> for ViewNode<Msg> {
                             ),
                         });
                         match presentation {
-                            ZsButtonPresentation::Standard => {
-                                let mut text_style = SemanticTextStyle::body();
-                                text_style.role = TextRole::Button;
-                                text_style.color = if *enabled {
-                                    ColorRole::PrimaryText
-                                } else {
-                                    ColorRole::DisabledText
-                                };
-                                text_style.horizontal_align = crate::HorizontalAlign::Center;
-                                self.paint_button_label(cx, bounds, label, text_style);
-                            }
+                            ZsButtonPresentation::Standard => self.paint_button_label(
+                                cx,
+                                bounds,
+                                label,
+                                self.button_label_style(*presentation, *enabled),
+                            ),
                             ZsButtonPresentation::Icon { icon } => {
-                                let icon_size = self
-                                    .button_art_size_px(cx.dpi)
-                                    .min(bounds.width.min(bounds.height).max(1));
-                                cx.draw(NativeDrawCommand::Icon(
-                                    crate::NativeDrawIconCommand::new(
-                                        *icon,
-                                        Rect {
-                                            x: bounds.x
-                                                + bounds.width.saturating_sub(icon_size) / 2,
-                                            y: bounds.y
-                                                + bounds.height.saturating_sub(icon_size) / 2,
-                                            width: icon_size,
-                                            height: icon_size,
-                                        },
-                                        crate::NativeIconColorMode::ThemeAware,
-                                    )
-                                    .with_color(if *enabled {
-                                        ColorRole::PrimaryText
-                                    } else {
-                                        ColorRole::DisabledText
-                                    }),
-                                ));
+                                self.paint_button_icon(cx, bounds, *icon, *enabled)
                             }
                             _ => unreachable!(),
                         }
@@ -3087,79 +3061,23 @@ impl<Msg: Clone> View<Msg> for ViewNode<Msg> {
                                 cx.dpi,
                             ),
                         });
-                        let mut text_style = SemanticTextStyle::body();
-                        text_style.role = TextRole::Button;
-                        text_style.color = if *enabled {
-                            ColorRole::AccentText
-                        } else {
-                            ColorRole::DisabledText
-                        };
-                        text_style.horizontal_align = crate::HorizontalAlign::Center;
-                        self.paint_button_label(cx, bounds, label, text_style);
+                        self.paint_button_label(
+                            cx,
+                            bounds,
+                            label,
+                            self.button_label_style(*presentation, *enabled),
+                        );
                     }
                     ZsButtonPresentation::Toolbar { icon, show_label } => {
-                        let platform = self.resolved_platform_style();
-                        let base = crate::ZsBaseControlMetrics::for_platform(platform);
-                        let metrics = ZsToolbarMetrics::for_platform(platform);
-                        let icon_size = self
-                            .button_art_size_px(cx.dpi)
-                            .min(bounds.width.min(bounds.height).max(1));
-                        let padding = base.button_padding_left.to_px(cx.dpi).round_i32().max(0);
-                        let content_gap = metrics.content_gap.to_px(cx.dpi).round_i32().max(0);
-                        let icon_bounds = Rect {
-                            x: if *show_label {
-                                bounds.x.saturating_add(padding)
-                            } else {
-                                bounds
-                                    .x
-                                    .saturating_add(bounds.width.saturating_sub(icon_size) / 2)
-                            },
-                            y: bounds
-                                .y
-                                .saturating_add(bounds.height.saturating_sub(icon_size) / 2),
-                            width: icon_size,
-                            height: icon_size,
-                        };
-                        cx.draw(NativeDrawCommand::Icon(
-                            crate::NativeDrawIconCommand::new(
-                                *icon,
-                                icon_bounds,
-                                crate::NativeIconColorMode::ThemeAware,
-                            )
-                            .with_color(if *enabled {
-                                ColorRole::PrimaryText
-                            } else {
-                                ColorRole::DisabledText
-                            }),
-                        ));
                         if *show_label {
-                            let text_x = icon_bounds
-                                .x
-                                .saturating_add(icon_bounds.width)
-                                .saturating_add(content_gap);
-                            let mut text_style = SemanticTextStyle::body();
-                            text_style.role = metrics.label_role;
-                            text_style.color = if *enabled {
-                                ColorRole::PrimaryText
-                            } else {
-                                ColorRole::DisabledText
-                            };
-                            text_style.horizontal_align = crate::HorizontalAlign::Start;
-                            cx.draw(NativeDrawCommand::Text(NativeDrawTextCommand::new(
+                            self.paint_button_label(
+                                cx,
+                                bounds,
                                 label,
-                                Rect {
-                                    x: text_x,
-                                    y: bounds.y,
-                                    width: bounds
-                                        .x
-                                        .saturating_add(bounds.width)
-                                        .saturating_sub(padding)
-                                        .saturating_sub(text_x)
-                                        .max(0),
-                                    height: bounds.height,
-                                },
-                                text_style,
-                            )));
+                                self.button_label_style(*presentation, *enabled),
+                            );
+                        } else {
+                            self.paint_button_icon(cx, bounds, *icon, *enabled);
                         }
                     }
                     #[cfg(feature = "accordion")]
@@ -3919,7 +3837,7 @@ impl<Msg: Clone> View<Msg> for ViewNode<Msg> {
                 return;
             }
             #[cfg(feature = "grid")]
-            ViewNodeKind::Grid { .. } => {}
+            ViewNodeKind::Grid { .. } | ViewNodeKind::ResponsiveGrid { .. } => {}
             #[cfg(feature = "dialog")]
             ViewNodeKind::ContentDialog { .. } => {}
             #[cfg(feature = "flyout")]

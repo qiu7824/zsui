@@ -730,6 +730,23 @@ pub(crate) fn command_bar_for_style<Msg>(
 }
 
 #[cfg(feature = "grid")]
+/// Places children in row-major order using as many equal-width columns as
+/// fit the content area. A single column can shrink below the requested
+/// width, subject to the children's own minimum sizes.
+pub fn responsive_grid<Msg>(
+    min_column_width: Dp,
+    children: impl IntoIterator<Item = ViewNode<Msg>>,
+) -> ViewNode<Msg> {
+    ViewNode::new(ViewNodeKind::ResponsiveGrid {
+        min_column_width,
+        max_columns: usize::MAX,
+        column_gap: None,
+        row_gap: None,
+    })
+    .children(children)
+}
+
+#[cfg(feature = "grid")]
 /// Creates a two-dimensional Grid using shared DPI-aware layout geometry.
 ///
 /// Every [`ZsGridCell`] carries an explicit zero-based placement, matching the

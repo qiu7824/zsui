@@ -1032,6 +1032,9 @@ pub use view::progress_ring;
 #[cfg(feature = "radio")]
 #[doc(hidden)]
 pub use view::radio_button;
+#[cfg(feature = "grid")]
+#[doc(hidden)]
+pub use view::responsive_grid;
 #[cfg(feature = "shell")]
 #[doc(hidden)]
 pub use view::settings_card;

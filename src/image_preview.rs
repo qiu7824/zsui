@@ -43,6 +43,7 @@ struct DecodeJob {
     generation: u64,
     frame_id: ZsImageFrameId,
     png: Arc<[u8]>,
+    target: Option<(u32, u32)>,
 }
 
 #[derive(Debug)]
@@ -106,13 +107,35 @@ impl ZsImagePreviewState {
     }
 
     pub fn set_png(&mut self, frame_id: ZsImageFrameId, png: impl Into<Arc<[u8]>>) -> u64 {
+        self.queue_png(frame_id, png.into(), None)
+    }
+
+    /// Queues a proportional thumbnail bounded by the given physical pixels.
+    /// Invalid dimensions and decode failures are reported by the snapshot.
+    pub fn set_png_sized(
+        &mut self,
+        frame_id: ZsImageFrameId,
+        png: impl Into<Arc<[u8]>>,
+        max_width: u32,
+        max_height: u32,
+    ) -> u64 {
+        self.queue_png(frame_id, png.into(), Some((max_width, max_height)))
+    }
+
+    fn queue_png(
+        &mut self,
+        frame_id: ZsImageFrameId,
+        png: Arc<[u8]>,
+        target: Option<(u32, u32)>,
+    ) -> u64 {
         let mut inner = self.lock();
         inner.generation = inner.generation.saturating_add(1);
         let generation = inner.generation;
         inner.pending = Some(DecodeJob {
             generation,
             frame_id,
-            png: png.into(),
+            png,
+            target,
         });
         inner.loading = true;
         inner.last_error = None;
@@ -204,7 +227,7 @@ fn image_preview_worker(shared: Arc<PreviewShared>) {
             )
         };
 
-        let result = decode_png_frame(job.frame_id, &job.png, max_decoded_bytes);
+        let result = decode_png(job.frame_id, &job.png, max_decoded_bytes, job.target);
         let mut inner = shared
             .inner
             .lock()
@@ -228,6 +251,35 @@ pub(crate) fn decode_png_frame(
     png: &[u8],
     max_decoded_bytes: usize,
 ) -> ZsuiResult<ZsImageFrame> {
+    decode_png(frame_id, png, max_decoded_bytes, None)
+}
+
+impl ZsImageFrame {
+    /// Decodes the first PNG frame to fit a physical-pixel box, without
+    /// upscaling. The byte limit still guards the source RGBA dimensions.
+    pub fn from_png_sized(
+        id: ZsImageFrameId,
+        bytes: &[u8],
+        max_width: u32,
+        max_height: u32,
+        max_decoded_bytes: usize,
+    ) -> ZsuiResult<Self> {
+        decode_png(id, bytes, max_decoded_bytes, Some((max_width, max_height)))
+    }
+}
+
+fn decode_png(
+    frame_id: ZsImageFrameId,
+    png: &[u8],
+    max_decoded_bytes: usize,
+    target: Option<(u32, u32)>,
+) -> ZsuiResult<ZsImageFrame> {
+    if matches!(target, Some((0, _) | (_, 0))) {
+        return Err(ZsuiError::invalid_spec(
+            "image_preview.target",
+            "target dimensions must be positive",
+        ));
+    }
     let mut decoder = png::Decoder::new(Cursor::new(png));
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let mut reader = decoder
@@ -252,15 +304,7 @@ pub(crate) fn decode_png_frame(
         ));
     }
 
-    let output_size = reader.output_buffer_size().ok_or_else(|| {
-        ZsuiError::invalid_spec("image_preview.png", "PNG output size is unavailable")
-    })?;
-    let mut decoded = vec![0; output_size];
-    let info = reader
-        .next_frame(&mut decoded)
-        .map_err(|error| ZsuiError::invalid_spec("image_preview.png", error.to_string()))?;
-    decoded.truncate(info.buffer_size());
-    let channels = match info.color_type {
+    let channels = match reader.output_color_type().0 {
         png::ColorType::Rgba => 4,
         png::ColorType::Rgb => 3,
         png::ColorType::GrayscaleAlpha => 2,
@@ -272,6 +316,40 @@ pub(crate) fn decode_png_frame(
             ))
         }
     };
+    let decode_error =
+        |error: png::DecodingError| ZsuiError::invalid_spec("image_preview.png", error.to_string());
+    // Ordinary PNGs can be reduced one scanline at a time. Adam7 passes
+    // and APNG subframes need the decoder's reconstruction step first.
+    if !header.interlaced && header.frame_control.is_none() {
+        let source = (header.width, header.height);
+        if let Some(size) = thumbnail_size(source, target) {
+            let frame = reduce_png_rows(frame_id, source, size, channels, |row| {
+                reader.read_row(row).map_err(decode_error)?.ok_or_else(|| {
+                    ZsuiError::invalid_spec("image_preview.png", "incomplete PNG frame")
+                })?;
+                Ok(())
+            })?;
+            // Consume the end of the compressed stream and check for errors.
+            reader.next_row().map_err(decode_error)?;
+            return Ok(frame);
+        }
+    }
+    let output_size = reader.output_buffer_size().ok_or_else(|| {
+        ZsuiError::invalid_spec("image_preview.png", "PNG output size is unavailable")
+    })?;
+    let mut decoded = vec![0; output_size];
+    let info = reader.next_frame(&mut decoded).map_err(decode_error)?;
+    decoded.truncate(info.buffer_size());
+    let source = (info.width, info.height);
+    if let Some(size) = thumbnail_size(source, target) {
+        let mut rows = decoded.chunks_exact(info.line_size);
+        return reduce_png_rows(frame_id, source, size, channels, |row| {
+            row.copy_from_slice(rows.next().ok_or_else(|| {
+                ZsuiError::invalid_spec("image_preview.png", "incomplete PNG frame")
+            })?);
+            Ok(())
+        });
+    }
     if channels < 4 {
         // Expand back to front in the decoder buffer so unread source pixels
         // survive. The header check above already bounds the RGBA allocation.
@@ -289,6 +367,72 @@ pub(crate) fn decode_png_frame(
         }
     }
     ZsImageFrame::from_rgba8(frame_id, info.width, info.height, decoded)
+}
+
+fn thumbnail_size((w, h): (u32, u32), target: Option<(u32, u32)>) -> Option<(u32, u32)> {
+    let (max_w, max_h) = target?;
+    if w <= max_w && h <= max_h {
+        return None;
+    }
+    let scaled = |value: u32, limit: u32, basis: u32| {
+        ((u64::from(value) * u64::from(limit) + u64::from(basis / 2)) / u64::from(basis)).max(1)
+            as u32
+    };
+    if u64::from(max_w) * u64::from(h) <= u64::from(max_h) * u64::from(w) {
+        Some((max_w, scaled(h, max_w, w)))
+    } else {
+        Some((scaled(w, max_h, h), max_h))
+    }
+}
+
+// Average source pixels in premultiplied space so transparent colors cannot
+// bleed into the icon. Each source row is consumed once, including odd edges.
+fn reduce_png_rows(
+    id: ZsImageFrameId,
+    (width, height): (u32, u32),
+    (out_w, out_h): (u32, u32),
+    channels: usize,
+    mut read: impl FnMut(&mut [u8]) -> ZsuiResult<()>,
+) -> ZsuiResult<ZsImageFrame> {
+    // All dimensions are bounded by the checked source RGBA size.
+    let mut row = vec![0; width as usize * channels];
+    let mut sums = vec![[0u64; 4]; out_w as usize];
+    let mut pixels = Vec::with_capacity(out_w as usize * out_h as usize * 4);
+    let edge = |i: u32, src: u32, dst: u32| (u64::from(i) * u64::from(src) / u64::from(dst)) as u32;
+    let mut top = 0;
+    for y in 1..=out_h {
+        let bottom = edge(y, height, out_h);
+        sums.fill([0; 4]);
+        for _ in top..bottom {
+            read(&mut row)?;
+            let mut start = 0;
+            for (column, sum) in sums.iter_mut().enumerate() {
+                let end = edge(column as u32 + 1, width, out_w) as usize * channels;
+                for p in row[start..end].chunks_exact(channels) {
+                    let [r, g, b, a] = match p {
+                        [v] => [*v, *v, *v, 255],
+                        [v, a] => [*v, *v, *v, *a],
+                        [r, g, b] => [*r, *g, *b, 255],
+                        [r, g, b, a] => [*r, *g, *b, *a],
+                        _ => unreachable!(),
+                    };
+                    for (total, value) in sum.iter_mut().zip([b, g, r, 255]) {
+                        *total += u64::from(value) * u64::from(a);
+                    }
+                }
+                start = end;
+            }
+        }
+        let mut left = 0;
+        for (column, sum) in sums.iter().enumerate() {
+            let right = edge(column as u32 + 1, width, out_w);
+            let divisor = u64::from(bottom - top) * u64::from(right - left) * 255;
+            pixels.extend(sum.map(|total| ((total + divisor / 2) / divisor) as u8));
+            left = right;
+        }
+        top = bottom;
+    }
+    ZsImageFrame::from_premultiplied_bgra8(id, out_w, out_h, pixels)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -488,6 +632,62 @@ mod tests {
         let cover = zs_image_render_geometry(&frame, bounds, ZsImageFit::Cover).unwrap();
         assert_eq!(cover.source.width, 200);
         assert_eq!(cover.source.x, 100);
+    }
+
+    #[test]
+    fn sized_png_retains_only_the_requested_icon_and_guards_source_dimensions() {
+        let bytes = png(1024, 1024, &[255, 64, 0, 128].repeat(1024 * 1024));
+        let limit = 1024 * 1024 * 4;
+        let frame = crate::stable::ImageFrame::from_png_sized(8, &bytes, 16, 16, limit).unwrap();
+        assert_eq!(
+            (frame.width(), frame.height(), frame.decoded_bytes()),
+            (16, 16, 1024)
+        );
+        assert!(crate::stable::ImageFrame::from_png_sized(8, &bytes, 16, 16, limit - 1).is_err());
+        assert!(crate::stable::ImageFrame::from_png_sized(8, &bytes, 0, 16, limit).is_err());
+        assert!(crate::stable::ImageFrame::from_png_sized(
+            8,
+            &bytes[..bytes.len() / 2],
+            16,
+            16,
+            limit
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn sized_png_filters_transparency_and_includes_odd_edges_without_upscaling() {
+        let bytes = png(3, 1, &[255, 0, 0, 255, 0, 255, 0, 0, 0, 0, 255, 255]);
+        let id = ZsImageFrameId::new(7);
+        let frame = ZsImageFrame::from_png_sized(id, &bytes, 1, 1, 12).unwrap();
+        assert_eq!(frame.premultiplied_bgra8(), &[85, 0, 85, 170]);
+        let original = ZsImageFrame::from_png_sized(id, &bytes, 128, 128, 12).unwrap();
+        assert_eq!((original.width(), original.height()), (3, 1));
+        assert_eq!(
+            original.premultiplied_bgra8(),
+            decode_png_frame(id, &bytes, 12)
+                .unwrap()
+                .premultiplied_bgra8()
+        );
+    }
+
+    #[test]
+    fn preview_applies_target_per_generation_and_keeps_last_frame_on_failure() {
+        let bytes = png(4, 8, &[64; 4 * 8 * 4]);
+        let mut preview = ZsImagePreviewState::default();
+        preview.set_png_sized(ZsImageFrameId(1), bytes.clone(), 4, 4);
+        assert!(preview.wait_for_idle(Duration::from_secs(2)));
+        let small = preview.snapshot().frame.unwrap();
+        assert_eq!((small.width(), small.height()), (2, 4));
+        preview.set_png_sized(ZsImageFrameId(2), bytes.clone(), 1, 0);
+        assert!(preview.wait_for_idle(Duration::from_secs(2)));
+        let failed = preview.snapshot();
+        assert!(failed.last_error.is_some());
+        assert_eq!(failed.frame.unwrap().id(), small.id());
+        preview.set_png(ZsImageFrameId(3), bytes);
+        assert!(preview.wait_for_idle(Duration::from_secs(2)));
+        let full = preview.snapshot().frame.unwrap();
+        assert_eq!((full.width(), full.height()), (4, 8));
     }
 
     #[test]

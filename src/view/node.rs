@@ -1225,6 +1225,13 @@ pub enum ViewNodeKind<Msg> {
         column_gap: Option<Dp>,
         row_gap: Option<Dp>,
     },
+    #[cfg(feature = "grid")]
+    ResponsiveGrid {
+        min_column_width: Dp,
+        max_columns: usize,
+        column_gap: Option<Dp>,
+        row_gap: Option<Dp>,
+    },
     Stack {
         direction: ViewStackDirection,
     },
@@ -2028,7 +2035,10 @@ impl<Msg> ViewNode<Msg> {
         let mut supports_overflow = matches!(self.kind, ViewNodeKind::Stack { .. });
         #[cfg(feature = "grid")]
         {
-            supports_overflow |= matches!(self.kind, ViewNodeKind::Grid { .. });
+            supports_overflow |= matches!(
+                self.kind,
+                ViewNodeKind::Grid { .. } | ViewNodeKind::ResponsiveGrid { .. }
+            );
         }
         #[cfg(feature = "tabs")]
         {
@@ -2094,9 +2104,20 @@ impl<Msg> ViewNode<Msg> {
     }
 
     #[cfg(feature = "grid")]
+    /// Caps the number of columns in a responsive grid. Zero means one column.
+    pub fn max_columns(mut self, count: usize) -> Self {
+        if let ViewNodeKind::ResponsiveGrid { max_columns, .. } = &mut self.kind {
+            *max_columns = count.max(1);
+        }
+        self
+    }
+
+    #[cfg(feature = "grid")]
     /// Overrides the Grid's horizontal spacing; `.gap(...)` remains the fallback.
     pub fn column_gap(mut self, gap: Dp) -> Self {
-        if let ViewNodeKind::Grid { column_gap, .. } = &mut self.kind {
+        if let ViewNodeKind::Grid { column_gap, .. }
+        | ViewNodeKind::ResponsiveGrid { column_gap, .. } = &mut self.kind
+        {
             *column_gap = Some(gap);
         }
         self
@@ -2105,7 +2126,9 @@ impl<Msg> ViewNode<Msg> {
     #[cfg(feature = "grid")]
     /// Overrides the Grid's vertical spacing; `.gap(...)` remains the fallback.
     pub fn row_gap(mut self, gap: Dp) -> Self {
-        if let ViewNodeKind::Grid { row_gap, .. } = &mut self.kind {
+        if let ViewNodeKind::Grid { row_gap, .. } | ViewNodeKind::ResponsiveGrid { row_gap, .. } =
+            &mut self.kind
+        {
             *row_gap = Some(gap);
         }
         self

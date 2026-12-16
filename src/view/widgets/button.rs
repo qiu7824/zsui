@@ -52,15 +52,13 @@ pub fn button<Msg>(label: impl Into<String>) -> ViewNode<Msg> {
     let platform =
         crate::platform_component_profile::PlatformComponentProfile::current().style;
     let metrics = crate::ZsBaseControlMetrics::for_platform(platform);
-    let label = label.into();
-    let minimum_width = metrics.button_minimum_width_for_label(&label);
     ViewNode::new(ViewNodeKind::Button {
-        label,
+        label: label.into(),
         presentation: ZsButtonPresentation::Standard,
         enabled: true,
         on_click: None,
     })
-    .min_width(minimum_width)
+    .min_width(metrics.button_minimum_width)
     .native_typography_height(metrics.button_height)
     .flex(0.0)
 }
@@ -86,15 +84,13 @@ pub fn primary_button<Msg>(label: impl Into<String>) -> ViewNode<Msg> {
     let platform =
         crate::platform_component_profile::PlatformComponentProfile::current().style;
     let metrics = crate::ZsBaseControlMetrics::for_platform(platform);
-    let label = label.into();
-    let minimum_width = metrics.button_minimum_width_for_label(&label);
     ViewNode::new(ViewNodeKind::Button {
-        label,
+        label: label.into(),
         presentation: ZsButtonPresentation::Primary,
         enabled: true,
         on_click: None,
     })
-    .min_width(minimum_width)
+    .min_width(metrics.button_minimum_width)
     .native_typography_height(metrics.button_height)
     .flex(0.0)
 }
@@ -133,20 +129,9 @@ fn toolbar_button_impl<Msg>(
     label: impl Into<String>,
     icon: crate::ZsIcon,
 ) -> ViewNode<Msg> {
-    let base = crate::ZsBaseControlMetrics::for_platform(platform);
     let metrics = ZsToolbarMetrics::for_platform(platform);
-    let label = label.into();
-    let minimum_width = Dp::new(
-        base
-            .estimated_text_width_with_shaping_reserve(&label)
-            .0
-            + base.button_padding_left.0
-            + metrics.icon_size.0
-            + metrics.content_gap.0
-            + base.button_padding_right.0,
-    );
     ViewNode::new(ViewNodeKind::Button {
-        label,
+        label: label.into(),
         presentation: ZsButtonPresentation::Toolbar {
             icon,
             show_label: true,
@@ -154,7 +139,6 @@ fn toolbar_button_impl<Msg>(
         enabled: true,
         on_click: None,
     })
-    .min_width(minimum_width)
     .native_typography_height(metrics.button_height)
     .flex(0.0)
 }

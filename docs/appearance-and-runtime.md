@@ -85,11 +85,67 @@ Raster caches are local to the resource and bounded to 16 entries and 1 MiB.
 Use `icon_source` on a standard icon or button. `MenuSpec::command_icon` associates
 resources with typed commands in framework-rendered menu flyouts. Native system
 menu surfaces retain their platform menu contract. `glyph_size` changes the
-logical em/viewbox extent without changing the hit target. Compound controls
-constrain artwork to its content slot; icon buttons and leading button icons
-reserve label space using the resolved artwork size. Optical ink bounds
+logical artwork extent. A standalone icon button keeps its square slot.
+Standard, primary and toolbar buttons measure their visible label with the
+same font, role and alignment used for painting. A leading icon adds its
+resolved width and the content gap. The taller of the label and icon sets the
+content height. Explicit padding replaces the platform insets on both axes.
+For `button_with_content`, the decorative subtree determines the content size
+and the accessible name is independent of that measurement. Optical ink bounds
 are measured separately: equal allocation sizes do not imply identical visible
 contours, internal whitespace or stroke weight.
+
+## Responsive layout
+
+With the `grid` feature, `responsive_grid` computes the column count from its
+own inner width on each layout, including nested layouts and DPI changes.
+Children keep their order and IDs. A single column can shrink below the
+requested wrapping threshold as far as the children's minimums permit.
+
+```rust
+use zsui::prelude::*;
+
+let actions = responsive_grid(Dp::new(148.0), [
+    button::<()>("保存 Save"),
+    button("Preview"),
+    button("Export"),
+])
+.gap(Dp::new(8.0))
+.row_gap(Dp::new(12.0))
+.max_columns(3);
+```
+
+The columns share the available width. Each row uses its tallest child after
+text wrapping. Fixed child sizes and maximum dimensions still apply. Use
+`column_gap` or `row_gap` to override either axis independently.
+
+## Skipping unchanged updates
+
+`window(...).stateful_by(state, key, view, update)` compares the key before and
+after each message. Choose a small value covering all inputs to the view,
+including callbacks. For example, a repeated selection can keep the same UI
+while recording the activation in application state.
+
+```rust
+use zsui::prelude::*;
+
+let window = window("Selection").stateful_by(
+    (false, 0_u64),
+    |state| state.0,
+    |state| button(if state.0 { "Selected" } else { "Select" }).on_click(()),
+    |state, (), _| {
+        state.0 = true;
+        state.1 += 1;
+    },
+);
+```
+
+Existing `stateful` and `stateful_with_commands` callbacks rebuild by default.
+Call `cx.skip_rebuild()` for a message that leaves the view inputs unchanged.
+Commands, focus requests and effects are still delivered. A changed message
+in the same batch or an explicit `invalidate_subtree` forces a rebuild.
+Retained controls can still repaint or relayout, for example after scrolling.
+Explicit background refreshes and restoration of released views remain independent.
 
 ## Retained subtrees
 

@@ -24,6 +24,28 @@ the semantic `Image` constructor used by ordinary View code; `image_preview`
 adds the application-owned asynchronous PNG decode snapshot without creating a
 second renderer or component tree.
 
+## Thumbnails and icons
+
+`ImageFrame::from_png_sized` takes a bounding box in **physical pixels**.
+Both dimensions must be positive. The first frame keeps its aspect ratio
+and smaller images keep their original size. For example, a 1024 × 1024
+source displayed as a 16 × 16 icon retains 1,024 bytes of pixel data.
+
+```rust
+use zsui::stable::ImageFrame;
+
+let icon = ImageFrame::from_png_sized(id, png_bytes, 16, 16, 4 * 1024 * 1024)?;
+let size = (icon.width(), icon.height(), icon.decoded_bytes());
+```
+
+The byte limit checks the source RGBA dimensions before reduction. Ordinary
+PNGs are processed by scanline with alpha-weighted color averaging. Interlaced
+images and animation subframes may require a full temporary decode. Only the
+reduced pixels are retained. For background decoding, use
+`preview.set_png_sized(frame_id, png_bytes, width, height)`. The last successful
+frame stays visible on failure. Include the target pixel dimensions in cache
+keys when one source can appear at multiple sizes or display scales.
+
 ## Decoded image cache
 
 Use `stable::ImageFrameCache` with `image-preview` for lists of avatars or

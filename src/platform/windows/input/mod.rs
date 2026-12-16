@@ -1595,6 +1595,25 @@ fn dispatch_windows_win32_window_view_input_with_quit_policy(
     Some(report)
 }
 
+fn show_windows_win32_window(hwnd: HWND) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{IsIconic, SW_RESTORE};
+    #[cfg(feature = "desktop-layer")]
+    if set_desktop_window_visibility(hwnd, true) {
+        return;
+    }
+    unsafe {
+        ShowWindow(
+            hwnd,
+            if IsIconic(hwnd) != 0 {
+                SW_RESTORE
+            } else {
+                SW_SHOW
+            },
+        );
+        SetForegroundWindow(hwnd);
+    }
+}
+
 /// Posts View window commands as system commands, so they animate, respect
 /// Aero Snap and go through the same close path as the system menu.
 #[cfg(feature = "window-chrome")]
@@ -1624,24 +1643,7 @@ fn post_windows_win32_window_commands(hwnd: HWND, commands: &[crate::ZsWindowCom
                 continue;
             }
             crate::ZsWindowCommand::Show => {
-                #[cfg(feature = "desktop-layer")]
-                if set_desktop_window_visibility(hwnd, true) {
-                    continue;
-                }
-                unsafe {
-                    use windows_sys::Win32::UI::WindowsAndMessaging::{
-                        IsIconic, SetForegroundWindow, SW_RESTORE, SW_SHOW,
-                    };
-                    ShowWindow(
-                        hwnd,
-                        if IsIconic(hwnd) != 0 {
-                            SW_RESTORE
-                        } else {
-                            SW_SHOW
-                        },
-                    );
-                    SetForegroundWindow(hwnd);
-                }
+                show_windows_win32_window(hwnd);
                 continue;
             }
         };
@@ -1701,29 +1703,11 @@ fn take_windows_win32_window_close_approval(hwnd: HWND) -> bool {
 fn dispatch_windows_win32_window_close_requested(
     hwnd: HWND,
 ) -> Option<WindowsWin32ViewInputDispatchReport> {
-    let mut report = dispatch_windows_win32_window_view_input_with_quit_policy(
+    dispatch_windows_win32_window_view_input_with_quit_policy(
         hwnd,
         WindowsWin32ViewInputRoute::dispatch_window_close_requested,
         false,
-    )?;
-    if report.handled && !report.quit_requested {
-        report.window_close_veto_count = 1;
-        report.push_trace("win32_window_close_vetoed".to_string());
-        let hwnd_value = hwnd as isize;
-        if let Some(record) = window_view_input_routes()
-            .lock()
-            .expect("window view input route registry should not be poisoned")
-            .iter_mut()
-            .find(|record| record.hwnd == hwnd_value)
-        {
-            record.report.window_close_veto_count += 1;
-            record
-                .report
-                .events
-                .push("win32_window_close_vetoed".to_string());
-        }
-    }
-    Some(report)
+    )
 }
 
 fn dispatch_windows_win32_app_commands(
