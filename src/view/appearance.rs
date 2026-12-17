@@ -396,22 +396,11 @@ impl<Msg> ViewNode<Msg> {
         icon: crate::ZsIcon,
         enabled: bool,
     ) {
-        let side = self
-            .button_art_size_px(cx.dpi)
-            .min(bounds.width.min(bounds.height).max(1));
+        let side = self.button_art_size_px(cx.dpi);
         cx.draw(NativeDrawCommand::Icon(
             crate::NativeDrawIconCommand::new(
                 icon,
-                Rect {
-                    x: bounds
-                        .x
-                        .saturating_add(bounds.width.saturating_sub(side) / 2),
-                    y: bounds
-                        .y
-                        .saturating_add(bounds.height.saturating_sub(side) / 2),
-                    width: side,
-                    height: side,
-                },
+                crate::NativeDrawIconCommand::bounds_in_slot(bounds, side),
                 crate::NativeIconColorMode::ThemeAware,
             )
             .with_color(if enabled {

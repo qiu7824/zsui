@@ -976,23 +976,18 @@ impl NativeDrawIconCommand {
         dpi: crate::Dpi,
         color_mode: NativeIconColorMode,
     ) -> Self {
-        let size = role
-            .logical_size(platform)
-            .to_px(dpi)
-            .round_i32()
-            .max(0)
-            .min(slot.width.max(0))
-            .min(slot.height.max(0));
-        Self::new(
-            icon,
-            Rect {
-                x: slot.x.saturating_add((slot.width.max(0) - size) / 2),
-                y: slot.y.saturating_add((slot.height.max(0) - size) / 2),
-                width: size,
-                height: size,
-            },
-            color_mode,
-        )
+        let size = role.logical_size(platform).to_px(dpi).round_i32();
+        Self::new(icon, Self::bounds_in_slot(slot, size), color_mode)
+    }
+
+    pub(crate) fn bounds_in_slot(slot: Rect, requested: i32) -> Rect {
+        let size = requested.clamp(0, slot.width.min(slot.height).max(0));
+        Rect {
+            x: slot.x.saturating_add((slot.width.max(0) - size) / 2),
+            y: slot.y.saturating_add((slot.height.max(0) - size) / 2),
+            width: size,
+            height: size,
+        }
     }
 
     /// Fits a native image's aspect ratio without stretching its glyph.

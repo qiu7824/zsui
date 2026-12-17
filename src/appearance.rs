@@ -578,17 +578,10 @@ pub(crate) fn style_command(
                 icon.custom_color = Some(color);
             }
             if let Some(size) = appearance.icon_size {
-                let side = Dp::new(size.dip())
-                    .to_px(dpi)
-                    .round_i32()
-                    .max(1)
-                    .min(bounds.width.min(bounds.height).max(1));
-                icon.bounds = crate::Rect {
-                    x: icon.bounds.x + (icon.bounds.width - side) / 2,
-                    y: icon.bounds.y + (icon.bounds.height - side) / 2,
-                    width: side,
-                    height: side,
-                };
+                // Center in the original slot. Re-centering within the rounded
+                // role glyph can lose a pixel on each axis at fractional DPI.
+                let side = Dp::new(size.dip()).to_px(dpi).round_i32().max(1);
+                icon.bounds = crate::NativeDrawIconCommand::bounds_in_slot(bounds, side);
             }
         }
         #[cfg(feature = "static-icons")]

@@ -186,6 +186,69 @@ fn labelled_buttons_center_the_whole_group_and_keep_the_gap_on_resize() {
     }
 }
 
+#[cfg(feature = "icon")]
+#[test]
+fn explicit_icon_size_centers_in_the_original_slot_at_fractional_dpi() {
+    for scale in [1.0, 1.25, 1.5, 1.75, 2.0] {
+        let dpi = Dpi::new(96.0 * scale);
+        let px = |dp| Dp::new(dp).to_px(dpi).round_i32();
+        let slot = Rect {
+            x: 7,
+            y: 13,
+            width: px(24.),
+            height: px(32.),
+        };
+        let expected = Rect {
+            x: slot.x + px(4.),
+            y: slot.y + px(8.),
+            width: px(16.),
+            height: px(16.),
+        };
+        let symbol = crate::ZsIcon::Search;
+        for node in [
+            icon::<()>(symbol).icon_size(crate::ZsIconSize::Small),
+            icon(symbol).glyph_size(Dp::new(16.)),
+        ] {
+            let mut view = node.with_platform_style_override(crate::ZsPlatformStyle::Windows);
+            view.layout(&mut ViewLayoutCx::new(slot, dpi));
+            let mut paint = ViewPaintCx::new(dpi);
+            view.paint(&mut paint);
+            let [NativeDrawCommand::Icon(glyph)] = paint.plan().commands.as_slice() else {
+                panic!("expected one icon");
+            };
+            assert_eq!(glyph.bounds, expected, "scale {scale}");
+        }
+    }
+}
+
+#[cfg(all(feature = "button", feature = "icon"))]
+#[test]
+fn collapsed_icon_slots_have_no_visible_artwork() {
+    let dpi = Dpi::standard();
+    let symbol = crate::ZsIcon::Search;
+    for mut view in [
+        icon::<()>(symbol).glyph_size(Dp::new(16.)),
+        icon_button("Search", symbol),
+    ] {
+        for (width, height) in [(0, 32), (32, 0)] {
+            let slot = Rect {
+                x: 5,
+                y: 7,
+                width,
+                height,
+            };
+            view.layout(&mut ViewLayoutCx::new(slot, dpi));
+            let mut paint = ViewPaintCx::new(dpi);
+            view.paint(&mut paint);
+            for cmd in &paint.plan().commands {
+                if let NativeDrawCommand::Icon(icon) = cmd {
+                    assert_eq!((icon.bounds.width, icon.bounds.height), (0, 0));
+                }
+            }
+        }
+    }
+}
+
 #[cfg(all(feature = "button", feature = "icon"))]
 #[test]
 fn standalone_and_button_artwork_respect_role_overrides_and_icon_button_hit_slots() {
